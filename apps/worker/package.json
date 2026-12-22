@@ -1,0 +1,32 @@
+{
+  "name": "@kiranaos/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@kiranaos/config": "workspace:*",
+    "@kiranaos/contracts": "workspace:*",
+    "bullmq": "^5.49.1",
+    "drizzle-orm": "^0.45.2",
+    "ioredis": "^5.6.1",
+    "nodemailer": "^10.1.0",
+    "pg": "^8.15.6",
+    "pino": "^9.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/nodemailer": "^6.4.17",
+    "@types/pg": "^8.11.11",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.2"
+  }
+}
