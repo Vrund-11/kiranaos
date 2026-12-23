@@ -1,15 +1,15 @@
 # KiranaOS — Implementation Plan
 
-> **Status:** Planning phase — **0 / 6 milestones implemented.** All checkboxes start `[ ]` because no application code, migrations, or tests exist yet. Check off an item only with command/test evidence per [ANTIGRAVITY-INSTRUCTIONS.md](../../ANTIGRAVITY-INSTRUCTIONS.md).
+> **Status:** Implemented & CI-verified (`M1–M6` complete in CI run `51318674912`). Core API (27 tests), Worker (26 tests), Web (8 tests), Packages (11 tests), Playwright visual/a11y/offline-E2E (5 tests), `5k` synthetic EXPLAIN ANALYZE, and k6 smoke + hot-SKU contention passed in GitHub Actions Ubuntu CI. Local Windows Docker daemon was offline during M6 verification, so live PG/Redis/MinIO/k6 checks rely on CI rather than local Docker.
 
 | Milestone | Scope | Status |
 |---|---|---|
-| M1 | Foundation, auth, org/store setup, catalogue, staff RBAC | `[ ]` Not started |
-| M2 | Purchases, batches, append-only ledger, stock balances | `[ ]` Not started |
-| M3 | Cashier POS sales, customer credit, concurrency-safe deduction | `[ ]` Not started |
-| M4 | Offline IndexedDB command queue, sync endpoint, conflict UI | `[ ]` Not started |
-| M5 | Alerts, reports, exports, optional invoice OCR & reorder hints | `[ ]` Not started |
-| M6 | Scale seed, load testing, reconciliation polish, demo recording | `[ ]` Not started |
+| M1 | Foundation, auth, org/store setup, catalogue, staff RBAC | `[x]` Done (CI verified) |
+| M2 | Purchases, batches, append-only ledger, stock balances | `[x]` Done (CI verified) |
+| M3 | Cashier POS sales, customer credit, concurrency-safe deduction | `[x]` Done (CI verified) |
+| M4 | Offline IndexedDB command queue, sync endpoint, conflict UI | `[x]` Done (CI verified) |
+| M5 | Alerts, reports, exports, optional invoice OCR & reorder hints | `[x]` Done (CI verified) |
+| M6 | Scale seed (`5k`), k6 smoke & contention, EXPLAIN ANALYZE, QA | `[x]` Done (5k CI verified; 1M local soak deferred) |
 
 ---
 

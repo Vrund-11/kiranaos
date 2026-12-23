@@ -751,7 +751,7 @@ export default function PosPage() {
 
       <div className="grid gap-5 lg:grid-cols-12">
         {/* Left Pane (7 cols): Barcode/Search + Product Tiles */}
-        <div className="lg:col-span-7 space-y-4">
+        <div className="min-w-0 lg:col-span-7 space-y-4">
           <form onSubmit={handleBarcodeSearchSubmit} className="relative">
             <label htmlFor="pos-barcode-search" className="sr-only">
               Scan barcode or search product SKU
@@ -864,7 +864,7 @@ export default function PosPage() {
         </div>
 
         {/* Right Pane (5 cols): Active Cart & Checkout */}
-        <div className="lg:col-span-5">
+        <div className="min-w-0 lg:col-span-5">
           <div className="sticky top-20 rounded-xl border border-[#334155] bg-[#0E1223] p-4 space-y-4">
             <div className="flex items-center justify-between border-b border-[#334155] pb-3">
               <div className="flex items-center gap-2">

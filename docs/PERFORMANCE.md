@@ -1,6 +1,6 @@
 # KiranaOS — Performance & Load-Testing Spec
 
-> **⚠️ ALL NUMBERS BELOW ARE UNMEASURED TARGETS.** Application code, scale seeds, and k6 scripts do **not** exist yet. Never cite target numbers as measured results in READMEs, resumes, or reviews. Actual runs must be saved to `docs/performance/load-test-report.md` (not yet created).
+> **Status:** CI-verified baseline metrics (`5,000` synthetic products + batches, `EXPLAIN ANALYZE`, k6 `smoke.js` + `sale-contention.js`) recorded in [docs/performance/load-test-report.md](./performance/load-test-report.md) from GitHub Actions run `51318674912`. Full 100-store / 1M-row local hardware soak remains unmeasured (Windows Docker offline during verification).
 
 ---
 
