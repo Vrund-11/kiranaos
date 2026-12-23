@@ -10,6 +10,7 @@ export const options = {
   iterations: 20,
   thresholds: {
     http_req_duration: ['p(95)<500'],
+    checks: ['rate==1'],
   },
 };
 
@@ -41,7 +42,7 @@ export function setup() {
       trackExpiry: false,
       costPriceMinor: 5000,
       sellingPriceMinor: 6000,
-      taxRateBps: 500,
+      taxRateBps: 0,
       reorderLevel: '1',
     }),
     { headers },
@@ -53,7 +54,7 @@ export function setup() {
     `${BASE_URL}/api/v1/stock-adjustments`,
     JSON.stringify({
       storeId,
-      reasonCode: 'OPENING_BALANCE',
+      reasonCode: 'OPENING_STOCK',
       notes: 'k6 single item setup',
       items: [{ productId, quantityDelta: '1' }],
     }),
@@ -61,7 +62,7 @@ export function setup() {
   );
   check(adjRes, { 'stock seeded 1 unit': (r) => r.status === 201 || r.status === 200 });
 
-  return { token, storeId, productId };
+  return { token, storeId, productId, headers };
 }
 
 export default function (data) {
@@ -71,9 +72,8 @@ export default function (data) {
     JSON.stringify({
       storeId: data.storeId,
       paymentMethod: 'CASH',
-      amountPaidMinor: 6000,
-      discountMinor: 0,
-      items: [{ productId: data.productId, inputQuantity: '1', inputUnit: 'pcs' }],
+      amountPaidMinor: 6300,
+      items: [{ productId: data.productId, inputQuantity: '1', inputUnit: 'pcs', discountMinor: 0 }],
     }),
     {
       headers: {
@@ -86,5 +86,20 @@ export default function (data) {
   );
   check(res, {
     'expected 201 or 409 (zero negative stock / 5xx)': (r) => r.status === 201 || r.status === 409,
+  });
+}
+
+export function teardown(data) {
+  if (!data.productId) return;
+  const invRes = http.get(
+    `${BASE_URL}/api/v1/inventory/${data.productId}?storeId=${data.storeId}`,
+    { headers: { Authorization: `Bearer ${data.token}` } },
+  );
+  check(invRes, {
+    'post-contention inventory balance == 0': (r) => {
+      if (r.status !== 200) return false;
+      const qty = Number(r.json('balance.quantityOnHand'));
+      return Number.isFinite(qty) && qty === 0;
+    },
   });
 }

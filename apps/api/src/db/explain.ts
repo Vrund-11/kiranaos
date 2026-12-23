@@ -16,12 +16,11 @@ async function runPlan(label: string, query: ReturnType<typeof sql>) {
 
 try {
   const storeRes = await db.execute(
-    sql`SELECT id, organisation_id FROM stores WHERE code = 'MAIN' LIMIT 1`,
+    sql`SELECT id, organisation_id FROM stores WHERE code = 'main-bazaar' ORDER BY id LIMIT 1`,
   );
   const row = storeRes.rows[0] as { id: string; organisation_id: string } | undefined;
   if (!row) {
-    console.log('No seeded store found; run db:seed first.');
-    process.exit(0);
+    throw new Error('No seeded store found; run db:seed first.');
   }
 
   await runPlan(
