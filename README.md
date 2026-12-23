@@ -1,6 +1,6 @@
 # KiranaOS
 
-> **Status:** Documentation & specification phase — application code **not yet implemented** (0/6 milestones complete). No runtime tests, migrations, or benchmarks have been executed yet.
+> **Status:** Implemented across `apps/{api,web,worker}` and `packages/{config,contracts,domain,ui}` (`v1.0.0-rc1`). CI verified (`72/72` Vitest tests, `5/5` Playwright visual/WCAG/offline-sync E2E, `EXPLAIN ANALYZE` over 5k seeded SKUs, and k6 smoke + 20-VU contention in GitHub Actions run `51318674912`). Local Windows verification covered unit tests + production builds (`16` PG integration tests skipped locally due to offline Windows Docker).
 
 Lightweight, reliability-first operating system for small shops (kirana / neighborhood retail). Manages multi-branch catalogues, suppliers, partial purchases, batch/expiry inventory, atomic cashier POS sales, customer credit ledgers, inter-store transfers, temporary offline queueing with explicit conflict review, and local reports — built on a **₹0 local open-source stack**.
 
@@ -128,12 +128,14 @@ npm run typecheck
 npm run test:unit        # packages/domain + contracts
 npm run test:integration # Fastify + Testcontainers/Docker Postgres + Redis (incl. race tests)
 npm run test:e2e         # Playwright
-npm run build
+pnpm run build
 
-# 5. Load tests (Milestone 6)
-k6 run tests/load/product-search.js
-k6 run tests/load/concurrent-sales.js
+# 5. Load & E2E verification (CI scripts)
+pnpm test:e2e
+pnpm db:seed:perf && pnpm db:explain
 ```
+
+*(Note: Package manager is `pnpm` via root [package.json](./package.json); legacy npm examples in older specs map directly to `pnpm` scripts.)*
 
 Planned local URLs:
 - Web PWA: `http://localhost:5173`
@@ -161,12 +163,12 @@ Planned local URLs:
 
 | Email | Dev Password | Role | Store Scope |
 |---|---|---|---|
-| `owner@demo.kirana.local` | `OwnerDev!2026` | `OWNER` | All stores in Demo Org |
-| `manager.main@demo.kirana.local` | `ManagerDev!2026` | `MANAGER` | Main Branch |
-| `cashier.main@demo.kirana.local` | `CashierDev!2026` | `CASHIER` | Main Branch |
-| `clerk.main@demo.kirana.local` | `ClerkDev!2026` | `INVENTORY_CLERK` | Main Branch |
-| `accountant@demo.kirana.local` | `AccountantDev!2026` | `ACCOUNTANT` | All stores (read/credit) |
-| `admin@platform.kirana.local` | `PlatformDev!2026` | `PLATFORM_ADMIN` | Cross-org support |
+| `owner@lakshmi.example` | `KiranaDev123!` | `OWNER` | All stores in Lakshmi Mart |
+| `manager@lakshmi.example` | `KiranaDev123!` | `MANAGER` | Main Bazaar (`main-bazaar`) |
+| `cashier@lakshmi.example` | `KiranaDev123!` | `CASHIER` | Main Bazaar |
+| `clerk@lakshmi.example` | `KiranaDev123!` | `INVENTORY_CLERK` | Main Bazaar |
+| `accountant@lakshmi.example` | `KiranaDev123!` | `ACCOUNTANT` | All stores (read/credit) |
+| `platform@kiranaos.example` | `KiranaDev123!` | `PLATFORM_ADMIN` | Cross-org support |
 
 ---
 
@@ -186,6 +188,6 @@ Planned local URLs:
 
 ## Current Limitations
 
-- Application source code, Dockerfiles, migrations, tests, and load-test reports do **not** exist yet.
-- Hosting does **not** exist; design targets local Docker Compose first.
-- All latency, throughput, and scale numbers in [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) are **UNMEASURED targets**.
+- CI verified `5,000` synthetic products/batches + k6 20-VU contention in GitHub Actions; the aspirational 100-store / 1,000,000-row local soak benchmark in [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) remains deferred on local hardware.
+- Local Windows Docker daemon was offline during final verification; live PostgreSQL/Redis/MinIO/k6 checks rely on GitHub Actions Linux containers (`51318674912`).
+- Measured baseline metrics live in [docs/performance/load-test-report.md](./docs/performance/load-test-report.md).
