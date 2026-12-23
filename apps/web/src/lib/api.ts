@@ -1,19 +1,32 @@
-import type { Role, StockAdjustmentReason, SyncResolutionAction } from '@kiranaos/contracts';
 import type {
+  MembershipStatus,
+  OrgStatus,
+  Role,
+  StockAdjustmentReason,
+  SyncResolutionAction,
+  TaxMode,
+} from '@kiranaos/contracts';
+import type {
+  AdminOrganisationDto,
   AuthMembership,
   AuthOrganisation,
   AuthUser,
   CategoryDto,
+  CreditAgingReportDto,
   CreditLedgerEntryDto,
   CustomerDto,
+  DeadLetterJobDto,
   InventoryLedgerEntryDto,
+  InventoryReportSummary,
   MoverRowDto,
   NotificationDto,
   ProductBatchDto,
   ProductDto,
   PurchaseOrderDto,
   ReconciliationRowDto,
+  ReorderHintRowDto,
   SaleDto,
+  SaleReturnDto,
   SalesReportSummary,
   StaffMemberDto,
   StockAdjustmentDraft,
@@ -22,6 +35,8 @@ import type {
   StoreComparisonRowDto,
   StoreDto,
   SupplierDto,
+  SupplierPaymentDto,
+  SupplierReportRowDto,
   SyncCommandBatchOutcome,
   SyncConflictInfo,
   UnitConversionDto,
@@ -203,6 +218,32 @@ export const api = {
       skipAuthRefresh: true,
     });
   },
+  register(body: {
+    organisationName: string;
+    organisationSlug?: string;
+    storeName: string;
+    storeCode: string;
+    fullName: string;
+    email: string;
+    phone?: string;
+    password: string;
+    currency?: string;
+    taxMode?: TaxMode;
+    timezone?: string;
+  }) {
+    return apiFetch<AuthSessionResponse>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      skipAuthRefresh: true,
+    });
+  },
+  acceptInvite(body: { inviteToken: string; fullName?: string; password?: string }) {
+    return apiFetch<{ ok: boolean; membershipId: string }>('/auth/invitations/accept', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      skipAuthRefresh: true,
+    });
+  },
   logout() {
     return apiFetch<{ ok: boolean }>('/auth/logout', {
       method: 'POST',
@@ -212,6 +253,15 @@ export const api = {
   },
   me() {
     return apiFetch<Omit<AuthSessionResponse, 'accessToken'>>('/auth/me');
+  },
+  getOrganisation() {
+    return apiFetch<AuthOrganisation>('/organisation');
+  },
+  updateOrganisation(body: { name?: string; taxMode?: TaxMode; timezone?: string }) {
+    return apiFetch<AuthOrganisation>('/organisation', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
   },
   registerDevice(body: { storeId: string; deviceId: string; label: string }) {
     return apiFetch<{ id: string; deviceId: string; storeId: string }>('/auth/devices', {
@@ -240,6 +290,7 @@ export const api = {
     body: {
       name?: string;
       address?: string | null;
+      timezone?: string;
       allowNegativeStock?: boolean;
       active?: boolean;
     },
@@ -264,11 +315,126 @@ export const api = {
       body: JSON.stringify(body),
     });
   },
+  updateStaffMembership(
+    membershipId: string,
+    body: { role?: Role; storeId?: string | null; status?: MembershipStatus },
+  ) {
+    return apiFetch<StaffMemberDto>(`/staff/${membershipId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  },
   listCategories() {
     return apiFetch<PageWrapper<CategoryDto>>('/categories');
   },
-  listSuppliers() {
-    return apiFetch<PageWrapper<SupplierDto>>('/suppliers');
+  createCategory(body: { name: string; slug?: string; parentId?: string | null }) {
+    return apiFetch<CategoryDto>('/categories', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  updateCategory(
+    categoryId: string,
+    body: { name?: string; slug?: string; parentId?: string | null; active?: boolean },
+  ) {
+    return apiFetch<CategoryDto>(`/categories/${categoryId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  },
+  listSuppliers(search?: string) {
+    const q = search ? `?search=${encodeURIComponent(search)}` : '';
+    return apiFetch<PageWrapper<SupplierDto>>(`/suppliers${q}`);
+  },
+  createSupplier(body: {
+    name: string;
+    contactName?: string;
+    phone?: string;
+    email?: string;
+    address?: string;
+    gstin?: string;
+    notes?: string;
+  }) {
+    return apiFetch<SupplierDto>('/suppliers', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  updateSupplier(
+    supplierId: string,
+    body: {
+      name?: string;
+      contactName?: string;
+      phone?: string;
+      email?: string;
+      address?: string;
+      gstin?: string | null;
+      notes?: string | null;
+      active?: boolean;
+    },
+  ) {
+    return apiFetch<SupplierDto>(`/suppliers/${supplierId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  },
+  getProduct(productId: string, storeId?: string) {
+    const q = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
+    return apiFetch<
+      ProductDto & {
+        units: UnitConversionDto[];
+        suppliers: Array<{
+          supplierId: string;
+          supplierName: string;
+          supplierSku: string | null;
+          lastUnitCostMinor: number | null;
+          leadTimeDays: number | null;
+          isPrimary: boolean;
+        }>;
+      }
+    >(`/products/${productId}${q}`);
+  },
+  addProductUnit(
+    productId: string,
+    body: {
+      unitCode: string;
+      factorToBase: string;
+      barcode?: string;
+      isDefaultPurchaseUnit?: boolean;
+      isDefaultSaleUnit?: boolean;
+    },
+  ) {
+    return apiFetch<UnitConversionDto>(`/products/${productId}/units`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  deleteProductUnit(productId: string, unitId: string) {
+    return apiFetch<{ ok: boolean }>(`/products/${productId}/units/${unitId}`, {
+      method: 'DELETE',
+    });
+  },
+  linkProductSupplier(
+    productId: string,
+    body: {
+      supplierId: string;
+      supplierSku?: string;
+      lastUnitCostMinor?: number;
+      leadTimeDays?: number;
+      isPrimary?: boolean;
+    },
+  ) {
+    return apiFetch<{
+      productId: string;
+      supplierId: string;
+      supplierSku: string | null;
+      lastUnitCostMinor: number | null;
+      leadTimeDays: number | null;
+      isPrimary: boolean;
+    }>(`/products/${productId}/suppliers`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
   },
   listProducts(params: {
     search?: string;
@@ -342,6 +508,88 @@ export const api = {
       body: JSON.stringify(body),
     });
   },
+  updatePurchaseOrder(
+    purchaseId: string,
+    body: {
+      supplierId?: string;
+      notes?: string | null;
+      items?: Array<{
+        productId: string;
+        inputUnit: string;
+        inputQuantity: string;
+        unitCostMinor: number;
+        taxRateBps: number;
+      }>;
+    },
+  ) {
+    return apiFetch<PurchaseOrderDto>(`/purchases/${purchaseId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  },
+  submitPurchaseOrder(purchaseId: string) {
+    return apiFetch<PurchaseOrderDto>(`/purchases/${purchaseId}/submit`, {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+  cancelPurchaseOrder(purchaseId: string) {
+    return apiFetch<PurchaseOrderDto>(`/purchases/${purchaseId}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    });
+  },
+  directReceivePurchase(body: {
+    storeId: string;
+    supplierId: string;
+    invoiceNumber?: string;
+    invoiceFileId?: string;
+    notes?: string;
+    items: Array<{
+      productId: string;
+      inputUnit: string;
+      inputQuantity: string;
+      unitCostMinor: number;
+      batchNumber: string;
+      expiresAt?: string | null;
+    }>;
+  }) {
+    return apiFetch<{
+      receiptId: string;
+      purchaseOrderId: null;
+      purchaseStatus: string;
+      totalAmountMinor: number;
+    }>('/purchases/direct-receive', {
+      method: 'POST',
+      idempotencyKey: crypto.randomUUID(),
+      body: JSON.stringify(body),
+    });
+  },
+  listSupplierPayments(supplierId: string, storeId?: string) {
+    const q = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
+    return apiFetch<{
+      supplier: SupplierDto;
+      summary: { totalBilledMinor: number; totalPaidMinor: number; balanceMinor: number };
+      data: SupplierPaymentDto[];
+    }>(`/suppliers/${supplierId}/payments${q}`);
+  },
+  recordSupplierPayment(
+    supplierId: string,
+    body: {
+      storeId: string;
+      purchaseOrderId?: string | null;
+      purchaseReceiptId?: string | null;
+      amountMinor: number;
+      method: 'CASH' | 'DIGITAL_MOCK' | 'BANK_TRANSFER';
+      referenceNote?: string;
+    },
+  ) {
+    return apiFetch<SupplierPaymentDto>(`/suppliers/${supplierId}/payments`, {
+      method: 'POST',
+      idempotencyKey: crypto.randomUUID(),
+      body: JSON.stringify(body),
+    });
+  },
   receivePurchase(
     purchaseId: string,
     body: {
@@ -378,6 +626,8 @@ export const api = {
       objectKey: string;
       mimeType: string;
       sizeBytes: number;
+      ocrStatus: string;
+      ocrDraftJson?: Record<string, unknown> | null;
       downloadUrl: string;
     }>('/files/invoices', {
       method: 'POST',
@@ -390,30 +640,52 @@ export const api = {
       id: string;
       objectKey: string;
       mimeType: string;
+      ocrStatus: string;
+      ocrDraftJson?: Record<string, unknown> | null;
       downloadUrl: string;
     }>(`/files/${encodeURIComponent(fileId)}`);
   },
+  listInventoryBalances(params: {
+    storeId: string;
+    search?: string;
+    active?: 'true' | 'false' | 'all';
+    cursor?: string;
+    limit?: number;
+  }) {
+    const qs = new URLSearchParams({ storeId: params.storeId });
+    if (params.search) qs.set('search', params.search);
+    if (params.active) qs.set('active', params.active);
+    if (params.cursor) qs.set('cursor', params.cursor);
+    if (params.limit) qs.set('limit', String(params.limit));
+    return apiFetch<PageWrapper<StockBalanceDto>>(`/inventory/balances?${qs.toString()}`);
+  },
   getProductInventory(productId: string, storeId: string) {
     return apiFetch<{
-      balance: StockBalanceDto;
+      balance: StockBalanceDto | null;
       batches: ProductBatchDto[];
       recentLedger: InventoryLedgerEntryDto[];
     }>(`/inventory/${productId}?storeId=${encodeURIComponent(storeId)}`);
   },
-  listLowStock(storeId: string) {
-    return apiFetch<PageWrapper<StockBalanceDto>>(
-      `/inventory/low-stock?storeId=${encodeURIComponent(storeId)}`,
-    );
+  listLowStock(storeId: string, cursor?: string) {
+    const qs = new URLSearchParams({ storeId });
+    if (cursor) qs.set('cursor', cursor);
+    return apiFetch<PageWrapper<StockBalanceDto>>(`/inventory/low-stock?${qs.toString()}`);
   },
-  listExpiring(storeId: string, days = 30) {
-    return apiFetch<PageWrapper<ProductBatchDto>>(
-      `/inventory/expiring?storeId=${encodeURIComponent(storeId)}&days=${days}&includeExpired=true`,
-    );
+  listExpiring(storeId: string, days = 30, cursor?: string) {
+    const qs = new URLSearchParams({ storeId, days: String(days), includeExpired: 'true' });
+    if (cursor) qs.set('cursor', cursor);
+    return apiFetch<PageWrapper<ProductBatchDto>>(`/inventory/expiring?${qs.toString()}`);
   },
-  listInventoryLedger(params: { storeId: string; productId?: string; eventType?: string }) {
+  listInventoryLedger(params: {
+    storeId: string;
+    productId?: string;
+    eventType?: string;
+    cursor?: string;
+  }) {
     const qs = new URLSearchParams({ storeId: params.storeId });
     if (params.productId) qs.set('productId', params.productId);
     if (params.eventType) qs.set('eventType', params.eventType);
+    if (params.cursor) qs.set('cursor', params.cursor);
     return apiFetch<PageWrapper<InventoryLedgerEntryDto>>(`/inventory/ledger?${qs.toString()}`);
   },
   createStockAdjustment(body: StockAdjustmentDraft) {
@@ -423,9 +695,18 @@ export const api = {
       body: JSON.stringify(body),
     });
   },
-  listTransfers(storeId?: string) {
-    const q = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
-    return apiFetch<PageWrapper<StockTransferDto>>(`/stock-transfers${q}`);
+  listTransfers(storeId?: string, cursor?: string) {
+    const qs = new URLSearchParams();
+    if (storeId) qs.set('storeId', storeId);
+    if (cursor) qs.set('cursor', cursor);
+    const q = qs.toString();
+    return apiFetch<PageWrapper<StockTransferDto>>(`/stock-transfers${q ? `?${q}` : ''}`);
+  },
+  cancelTransfer(transferId: string) {
+    return apiFetch<StockTransferDto>(`/stock-transfers/${transferId}/cancel`, {
+      method: 'POST',
+      body: '{}',
+    });
   },
   createTransfer(body: {
     fromStoreId: string;
@@ -481,6 +762,7 @@ export const api = {
       customerId?: string | null;
       paymentMethod: string;
       amountPaidMinor: number;
+      overrideReason?: string;
       items: Array<{
         productId: string;
         inputUnit: string;
@@ -496,12 +778,46 @@ export const api = {
       body: JSON.stringify(body),
     });
   },
-  listSales(params: { storeId?: string; limit?: number } = {}) {
+  listSales(params: {
+    storeId?: string;
+    paymentStatus?: string;
+    paymentMethod?: string;
+    status?: string;
+    search?: string;
+    from?: string;
+    to?: string;
+    cursor?: string;
+    limit?: number;
+  } = {}) {
     const qs = new URLSearchParams();
     if (params.storeId) qs.set('storeId', params.storeId);
+    if (params.paymentStatus) qs.set('paymentStatus', params.paymentStatus);
+    if (params.paymentMethod) qs.set('paymentMethod', params.paymentMethod);
+    if (params.status) qs.set('status', params.status);
+    if (params.search) qs.set('search', params.search);
+    if (params.from) qs.set('from', params.from);
+    if (params.to) qs.set('to', params.to);
+    if (params.cursor) qs.set('cursor', params.cursor);
     if (params.limit) qs.set('limit', String(params.limit));
     const q = qs.toString();
     return apiFetch<PageWrapper<SaleDto>>(`/sales${q ? `?${q}` : ''}`);
+  },
+  getSale(saleId: string) {
+    return apiFetch<SaleDto>(`/sales/${encodeURIComponent(saleId)}`);
+  },
+  createSaleReturn(
+    saleId: string,
+    body: {
+      reason: string;
+      refundMethod?: 'CASH' | 'DIGITAL_MOCK' | 'CREDIT_REVERSAL';
+      items: Array<{ saleItemId: string; quantity: string }>;
+    },
+  ) {
+    return apiFetch<SaleReturnDto>(`/sales/${encodeURIComponent(saleId)}/returns`, {
+      method: 'POST',
+      idempotencyKey: crypto.randomUUID(),
+      body: JSON.stringify(body),
+    });
   },
   voidSale(saleId: string, reason: string) {
     return apiFetch<SaleDto>(`/sales/${encodeURIComponent(saleId)}/void`, {
@@ -522,6 +838,21 @@ export const api = {
   }) {
     return apiFetch<CustomerDto>('/customers', {
       method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  updateCustomer(
+    customerId: string,
+    body: {
+      name?: string;
+      phone?: string;
+      address?: string;
+      creditLimitMinor?: number;
+      active?: boolean;
+    },
+  ) {
+    return apiFetch<CustomerDto>(`/customers/${customerId}`, {
+      method: 'PATCH',
       body: JSON.stringify(body),
     });
   },
@@ -638,6 +969,70 @@ export const api = {
   },
   getStoreComparisonReport() {
     return apiFetch<{ data: StoreComparisonRowDto[] }>('/reports/store-comparison');
+  },
+  getInventoryReport(storeId?: string) {
+    const q = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
+    return apiFetch<InventoryReportSummary>(`/reports/inventory${q}`);
+  },
+  getSuppliersReport(storeId?: string) {
+    const q = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
+    return apiFetch<{ data: SupplierReportRowDto[] }>(`/reports/suppliers${q}`);
+  },
+  getCreditAgingReport(storeId?: string) {
+    const q = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
+    return apiFetch<CreditAgingReportDto>(`/reports/credit-aging${q}`);
+  },
+  getReorderHintsReport(storeId: string) {
+    return apiFetch<{ formula: string; data: ReorderHintRowDto[] }>(
+      `/reports/reorder-hints?storeId=${encodeURIComponent(storeId)}`,
+    );
+  },
+  adminListOrganisations(cursor?: string) {
+    const q = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+    return apiFetch<PageWrapper<AdminOrganisationDto>>(`/admin/organisations${q}`);
+  },
+  adminCreateOrganisation(body: {
+    name: string;
+    slug?: string;
+    currency?: string;
+    taxMode?: TaxMode;
+    timezone?: string;
+    storeName?: string;
+    storeCode?: string;
+    ownerEmail?: string;
+    ownerFullName?: string;
+    ownerPassword?: string;
+  }) {
+    return apiFetch<
+      AdminOrganisationDto & {
+        owner?: { email: string; status: string; inviteToken?: string } | null;
+      }
+    >('/admin/organisations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+  adminUpdateOrganisation(
+    orgId: string,
+    body: { status?: OrgStatus; name?: string; taxMode?: TaxMode; timezone?: string },
+  ) {
+    return apiFetch<AdminOrganisationDto>(`/admin/organisations/${orgId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  },
+  adminListDlq(cursor?: string) {
+    const q = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+    return apiFetch<PageWrapper<DeadLetterJobDto>>(`/admin/dlq${q}`);
+  },
+  adminReplayDlq(dlqId: string) {
+    return apiFetch<{ ok: boolean; replayedDlqId: string; replayedOutboxId: string | null }>(
+      `/admin/dlq/${dlqId}/replay`,
+      {
+        method: 'POST',
+        body: '{}',
+      },
+    );
   },
   exportReportCsv(body: {
     reportType: 'SALES' | 'INVENTORY' | 'CREDIT_AGING' | 'LEDGER';

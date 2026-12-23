@@ -37,46 +37,61 @@ function ConflictCard({
   const isCreditConflict = conflict?.code === 'CREDIT_LIMIT_EXCEEDED';
   const isStockConflict = !isCreditConflict && conflict?.code === 'INSUFFICIENT_STOCK';
   const canAdjustQty =
-    canOverride &&
-    isStockConflict &&
+    (isStockConflict || isCreditConflict) &&
     Boolean(conflict?.suggestedResolutions.includes('ADJUST_QTY'));
-  const canPartial =
-    canOverride &&
-    !isCreditConflict &&
-    Boolean(conflict?.suggestedResolutions.includes('PARTIAL'));
+  const canPartial = Boolean(conflict?.suggestedResolutions.includes('PARTIAL'));
   const rawItems = Array.isArray(cmd.payload.items)
     ? (cmd.payload.items as Array<{
         productId: string;
         inputUnit: string;
         inputQuantity: string;
+        discountMinor?: number;
       }>)
     : [];
+
+  const [lineQtys, setLineQtys] = useState<string[]>(() =>
+    rawItems.map((it) => it.inputQuantity),
+  );
+  const [reasonNote, setReasonNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errMsg, setErrMsg] = useState<string | null>(null);
 
   const targetProductId =
     typeof conflict?.expected?.productId === 'string'
       ? conflict.expected.productId
       : rawItems[0]?.productId ?? '';
 
-  const [adjustQty, setAdjustQty] = useState(availableQty ?? rawItems[0]?.inputQuantity ?? '1');
-  const [reasonNote, setReasonNote] = useState('');
-  const [submitting, setSubmitting] = useState(false);
-  const [errMsg, setErrMsg] = useState<string | null>(null);
-
   useEffect(() => {
-    if (availableQty) {
-      setAdjustQty(availableQty);
-    }
-  }, [availableQty]);
+    const items = Array.isArray(cmd.payload.items)
+      ? (cmd.payload.items as Array<{
+          productId: string;
+          inputUnit: string;
+          inputQuantity: string;
+        }>)
+      : [];
+    setLineQtys(
+      items.map((it, idx) =>
+        availableQty && (it.productId === targetProductId || idx === 0)
+          ? availableQty
+          : it.inputQuantity,
+      ),
+    );
+  }, [cmd.commandId, cmd.payload.items, availableQty, targetProductId]);
 
   const handleAdjust = async () => {
     setSubmitting(true);
     setErrMsg(null);
     try {
-      const adjustedItems = rawItems.map((it, idx) =>
-        it.productId === targetProductId || idx === 0
-          ? { ...it, inputQuantity: adjustQty }
-          : it,
-      );
+      const adjustedItems = rawItems
+        .map((it, idx) => ({
+          ...it,
+          inputQuantity: (lineQtys[idx] ?? it.inputQuantity).trim(),
+        }))
+        .filter((it) => Number(it.inputQuantity) > 0);
+      if (adjustedItems.length === 0) {
+        setErrMsg('Keep at least one line with quantity > 0, or click Void / Discard.');
+        return;
+      }
       await onResolve(cmd.commandId, 'ADJUST_QTY', { adjustedItems });
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : 'Failed to adjust quantity');
@@ -176,33 +191,45 @@ function ConflictCard({
       )}
 
       {canAdjustQty && rawItems.length > 0 && (
-        <div className="rounded-lg border border-[#334155] bg-[#0F172A] p-3 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label
-              htmlFor={`adjust-${cmd.commandId}`}
-              className="text-xs font-semibold text-[#F8FAFC]"
+        <div className="rounded-lg border border-[#334155] bg-[#0F172A] p-3 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-[#F8FAFC]">
+              Adjust line quantities
+              {availableQty ? ` (server available: ${formatQty(availableQty)})` : ''}
+            </span>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleAdjust()}
+              className="min-h-11 rounded-lg bg-[#EF4444] px-3 py-2 text-xs font-bold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
             >
-              Adjust qty to available
-              {availableQty ? ` (max ${formatQty(availableQty)})` : ''}
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id={`adjust-${cmd.commandId}`}
-                type="text"
-                inputMode="decimal"
-                value={adjustQty}
-                onChange={(e) => setAdjustQty(e.target.value)}
-                className="w-28 rounded-lg border border-[#334155] bg-[#020617] px-2.5 py-2 text-sm text-[#F8FAFC] tabular-nums focus:border-white focus:outline-none"
-              />
-              <button
-                type="button"
-                disabled={submitting}
-                onClick={() => void handleAdjust()}
-                className="min-h-11 rounded-lg bg-[#EF4444] px-3 py-2 text-xs font-bold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
+              Apply Adjusted Qty
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {rawItems.map((it, idx) => (
+              <div
+                key={`${it.productId}-${it.inputUnit}-${idx}`}
+                className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#334155] bg-[#020617] px-2.5 py-1.5 text-xs"
               >
-                Adjust qty to available
-              </button>
-            </div>
+                <span className="font-mono text-[#94A3B8]">
+                  {it.productId.slice(0, 8)}… ({it.inputUnit}) · orig {it.inputQuantity}
+                </span>
+                <input
+                  id={`adjust-${cmd.commandId}-${idx}`}
+                  aria-label={`Adjusted quantity for line ${idx + 1}`}
+                  type="text"
+                  inputMode="decimal"
+                  value={lineQtys[idx] ?? it.inputQuantity}
+                  onChange={(e) =>
+                    setLineQtys((prev) =>
+                      prev.map((v, i) => (i === idx ? e.target.value : v)),
+                    )
+                  }
+                  className="w-24 rounded-lg border border-[#334155] bg-[#0E1223] px-2 py-1.5 text-sm text-[#F8FAFC] tabular-nums focus:border-white focus:outline-none"
+                />
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -252,37 +279,35 @@ function ConflictCard({
           Retry
         </button>
 
-        {canOverride ? (
-          <>
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() =>
-                conflict ? void handleAction('VOID') : void handleLocalDiscard()
-              }
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-200 hover:bg-red-950/70 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              Void / Discard
-            </button>
+        <button
+          type="button"
+          disabled={submitting}
+          onClick={() =>
+            conflict ? void handleAction('VOID') : void handleLocalDiscard()
+          }
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-200 hover:bg-red-950/70 disabled:opacity-50"
+        >
+          <Trash2 className="h-3.5 w-3.5" />
+          Void / Discard
+        </button>
 
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => void handleAction('OVERRIDE')}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-950/40 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-950/70 disabled:opacity-50"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-              Supervisor Override
-            </button>
-          </>
+        {canOverride ? (
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => void handleAction('OVERRIDE')}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-950/40 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-950/70 disabled:opacity-50"
+          >
+            <ShieldAlert className="h-3.5 w-3.5" />
+            Supervisor Override
+          </button>
         ) : (
           <span
-            title="Only Manager or Owner can resolve server conflicts"
+            title="Supervisor Override requires Manager or Owner"
             className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#0F172A] px-3 py-2 text-xs text-[#64748B]"
           >
             <ShieldAlert className="h-3.5 w-3.5" />
-            Resolution requires Manager/Owner
+            Override requires Manager/Owner
           </span>
         )}
       </div>

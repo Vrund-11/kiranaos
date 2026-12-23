@@ -73,6 +73,8 @@ export interface SupplierDto {
   phone?: string | null;
   email?: string | null;
   address?: string | null;
+  gstin?: string | null;
+  notes?: string | null;
   active?: boolean;
 }
 
@@ -110,12 +112,14 @@ export interface ProductDto {
 }
 
 export interface StockBalanceDto {
+  id?: string;
   storeId: string;
   productId: string;
   productName?: string;
   sku?: string;
   baseUnit?: BaseUnit;
   reorderLevel?: string;
+  active?: boolean;
   quantityOnHand: string;
   quantityReserved: string;
   version: number;
@@ -190,14 +194,39 @@ export interface CreditLedgerEntryDto {
 }
 
 export interface SaleItemDto {
+  id?: string;
   productId: string;
   productName?: string;
+  sku?: string;
+  baseUnit?: BaseUnit;
   batchId?: string | null;
   inputUnit?: string;
+  inputQuantity?: string;
   quantity: string;
+  returnedQuantity?: string;
   unitPriceMinor: number;
+  discountMinor?: number;
+  taxRateBps?: number;
   taxMinor: number;
   lineTotalMinor: number;
+}
+
+export interface SaleReturnItemDto {
+  id: string;
+  saleItemId: string;
+  productId: string;
+  quantity: string;
+  refundMinor: number;
+}
+
+export interface SaleReturnDto {
+  id: string;
+  returnNumber: string;
+  refundMethod: string;
+  refundAmountMinor: number;
+  reason: string;
+  createdAt: string;
+  items?: SaleReturnItemDto[];
 }
 
 export interface SaleDto {
@@ -219,6 +248,7 @@ export interface SaleDto {
   paymentStatus: PaymentStatus;
   customerBalanceAfterMinor?: number | null;
   items: SaleItemDto[];
+  returns?: SaleReturnDto[];
   createdAt: string;
 }
 
@@ -363,6 +393,91 @@ export interface StaffMemberDto {
   role: Role;
   storeId: string | null;
   status: MembershipStatus;
+  inviteExpiresAt?: string | null;
+  inviteToken?: string;
+}
+
+export interface SupplierPaymentDto {
+  id: string;
+  storeId: string;
+  supplierId: string;
+  purchaseOrderId?: string | null;
+  purchaseReceiptId?: string | null;
+  amountMinor: number;
+  method: 'CASH' | 'DIGITAL_MOCK' | 'BANK_TRANSFER';
+  referenceNote?: string | null;
+  paidAt: string;
+}
+
+export interface AdminOrganisationDto {
+  id: string;
+  name: string;
+  slug: string;
+  currency: string;
+  taxMode: TaxMode;
+  timezone: string;
+  status: OrgStatus;
+  storeCount?: number;
+  activeMemberCount?: number;
+  createdAt: string;
+}
+
+export interface DeadLetterJobDto {
+  id: string;
+  queueName: string;
+  jobId: string;
+  organisationId: string | null;
+  storeId: string | null;
+  eventType: string | null;
+  attemptsMade: number;
+  payloadJson: Record<string, unknown>;
+  lastError: string | null;
+  createdAt: string;
+}
+
+export interface InventoryReportSummary {
+  totalSkus: number;
+  totalQuantityOnHand: string;
+  totalCostValueMinor: number;
+  totalRetailValueMinor: number;
+  lowStockCount: number;
+  expiringSoonCount: number;
+  expiredCount: number;
+}
+
+export interface SupplierReportRowDto {
+  supplierId: string;
+  supplierName: string;
+  receiptCount: number;
+  totalSpendMinor: number;
+}
+
+export interface CreditAgingReportDto {
+  buckets: {
+    d0_30Minor: number;
+    d31_60Minor: number;
+    d61PlusMinor: number;
+  };
+  customers: Array<{
+    customerId: string;
+    name: string;
+    phone: string | null;
+    currentBalanceMinor: number;
+    creditLimitMinor: number;
+    daysOutstanding: number;
+  }>;
+}
+
+export interface ReorderHintRowDto {
+  productId: string;
+  name: string;
+  sku: string;
+  baseUnit: BaseUnit;
+  reorderLevel: string;
+  onHand: string;
+  sold14d: string;
+  dailyAvg: string;
+  suggestedReorderQty: string;
 }
 
 export interface SalesReportSummary {
@@ -396,6 +511,7 @@ export type StockAdjustmentDraft = {
   items: Array<{
     productId: string;
     batchId?: string | null;
-    quantityDelta: string;
+    quantityDelta?: string;
+    countedQuantity?: string;
   }>;
 };

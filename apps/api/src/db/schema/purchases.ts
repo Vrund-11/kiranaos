@@ -207,3 +207,48 @@ export const purchaseItems = pgTable(
     check('purchase_items_unit_cost_chk', sql`unit_cost_minor >= 0`),
   ],
 );
+
+export const supplierPayments = pgTable(
+  'supplier_payments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organisationId: uuid('organisation_id')
+      .notNull()
+      .references(() => organisations.id),
+    storeId: uuid('store_id').notNull(),
+    supplierId: uuid('supplier_id').notNull(),
+    purchaseOrderId: uuid('purchase_order_id'),
+    purchaseReceiptId: uuid('purchase_receipt_id'),
+    amountMinor: bigint('amount_minor', { mode: 'number' }).notNull(),
+    method: varchar('method', { length: 24 }).notNull(),
+    referenceNote: varchar('reference_note', { length: 120 }),
+    paidBy: uuid('paid_by')
+      .notNull()
+      .references(() => users.id),
+    paidAt: timestamp('paid_at', { withTimezone: true }).notNull().defaultNow(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.organisationId, t.storeId],
+      foreignColumns: [stores.organisationId, stores.id],
+      name: 'supplier_payments_org_store_fk',
+    }),
+    foreignKey({
+      columns: [t.organisationId, t.supplierId],
+      foreignColumns: [suppliers.organisationId, suppliers.id],
+      name: 'supplier_payments_org_supplier_fk',
+    }),
+    foreignKey({
+      columns: [t.organisationId, t.purchaseOrderId],
+      foreignColumns: [purchaseOrders.organisationId, purchaseOrders.id],
+      name: 'supplier_payments_org_po_fk',
+    }),
+    foreignKey({
+      columns: [t.organisationId, t.purchaseReceiptId],
+      foreignColumns: [purchaseReceipts.organisationId, purchaseReceipts.id],
+      name: 'supplier_payments_org_receipt_fk',
+    }),
+    check('supplier_payments_amount_chk', sql`amount_minor > 0`),
+  ],
+);

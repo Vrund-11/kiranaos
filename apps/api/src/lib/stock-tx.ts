@@ -147,7 +147,7 @@ export class CreditLimitConflictError extends AppError {
         currentBalanceMinor: params.currentBalanceMinor,
         availableCreditMinor,
       },
-      suggestedResolutions: ['PARTIAL', 'VOID', 'OVERRIDE'],
+      suggestedResolutions: ['ADJUST_QTY', 'PARTIAL', 'VOID', 'OVERRIDE'],
     };
   }
 }
@@ -1110,7 +1110,7 @@ export async function executeCreditPaymentInTx(
 export interface ExecuteStockAdjustmentInputItem {
   productId: string;
   batchId?: string | null;
-  quantityDelta: string;
+  quantityDelta?: string;
   countedQuantity?: string;
 }
 
@@ -1159,18 +1159,53 @@ export async function executeStockAdjustmentInTx(
     }
   }
 
-  const parsedItems = params.items.map((item) => {
-    const trimmed = item.quantityDelta.trim();
-    const isNeg = trimmed.startsWith('-');
-    const absStr = isNeg ? trimmed.slice(1) : trimmed;
-    const absScaled4 = parseQuantity4(absStr);
-    const deltaScaled4 = isNeg ? -absScaled4 : absScaled4;
-    return { ...item, deltaScaled4 };
-  });
-
   const lockKeys = productIds.map((productId) => ({ storeId: store.id, productId }));
   const { balanceMap, batchMap } = await lockStockAndBatches(tx, params.organisationId, lockKeys);
   const storeLocalDate = await getStoreLocalDate(tx, store.timezone);
+
+  const parsedItems = params.items.map((item) => {
+    let deltaScaled4: bigint;
+    if (item.quantityDelta !== undefined) {
+      const trimmed = item.quantityDelta.trim();
+      const isNeg = trimmed.startsWith('-');
+      const absStr = isNeg ? trimmed.slice(1) : trimmed;
+      const absScaled4 = parseQuantity4(absStr);
+      deltaScaled4 = isNeg ? -absScaled4 : absScaled4;
+    } else if (item.countedQuantity !== undefined) {
+      const countedScaled4 = parseQuantity4(item.countedQuantity, { allowZero: true });
+      const key = `${store.id}:${item.productId}`;
+      let baseQtyScaled4: bigint;
+      if (item.batchId) {
+        const target = (batchMap.get(key) ?? []).find((b) => b.id === item.batchId);
+        if (!target) {
+          throw new AppError(
+            404,
+            ERROR_CODES.NOT_FOUND,
+            `Batch ${item.batchId} not found for product ${item.productId}.`,
+          );
+        }
+        baseQtyScaled4 = parseQuantity4(target.quantity, { allowZero: true });
+      } else {
+        const bal = balanceMap.get(key)!;
+        baseQtyScaled4 = parseQuantity4(bal.quantityOnHand, { allowZero: true });
+      }
+      deltaScaled4 = countedScaled4 - baseQtyScaled4;
+      if (deltaScaled4 === 0n) {
+        throw new AppError(
+          400,
+          ERROR_CODES.VALIDATION_ERROR,
+          'Counted quantity matches current stock (zero delta).',
+        );
+      }
+    } else {
+      throw new AppError(
+        400,
+        ERROR_CODES.VALIDATION_ERROR,
+        'Either quantityDelta or countedQuantity is required.',
+      );
+    }
+    return { ...item, deltaScaled4 };
+  });
 
   const [adjustment] = await tx
     .insert(stockAdjustments)

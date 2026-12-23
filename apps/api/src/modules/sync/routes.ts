@@ -351,6 +351,7 @@ export async function registerSyncRoutes(
               deviceSeq: cmd.deviceSeq,
               commandId: cmd.commandId,
               commandType: cmd.type,
+              actorUserId: request.auth!.userId,
               payloadHash,
               payloadJson: cmd.payload,
               status: 'APPLIED',
@@ -377,6 +378,7 @@ export async function registerSyncRoutes(
                 deviceSeq: cmd.deviceSeq,
                 commandId: cmd.commandId,
                 commandType: cmd.type,
+                actorUserId: request.auth!.userId,
                 payloadHash,
                 payloadJson: cmd.payload,
                 status: 'CONFLICT',
@@ -433,6 +435,7 @@ export async function registerSyncRoutes(
               deviceSeq: cmd.deviceSeq,
               commandId: cmd.commandId,
               commandType: cmd.type,
+              actorUserId: request.auth!.userId,
               payloadHash,
               payloadJson: cmd.payload,
               status: 'REJECTED',
@@ -635,6 +638,15 @@ export async function registerSyncRoutes(
         }
       }
 
+      const isMgrOrOwnerInScope = request.auth!.roleScopes.some(
+        (s) =>
+          (s.role === 'OWNER' || s.role === 'MANAGER') &&
+          (!query.storeId || s.storeId === null || s.storeId === query.storeId),
+      );
+      if (!isMgrOrOwnerInScope) {
+        conditions.push(eq(syncCommands.actorUserId, request.auth!.userId));
+      }
+
       if (query.cursor) {
         const cur = decodeCursor(query.cursor);
         const curDate = new Date(cur.t);
@@ -661,7 +673,7 @@ export async function registerSyncRoutes(
 
   app.post(
     '/sync/conflicts/:commandId/resolve',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER', 'CASHIER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { commandId } = z.object({ commandId: z.string().min(1).max(64) }).parse(request.params);
@@ -685,7 +697,7 @@ export async function registerSyncRoutes(
           throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Sync command not found.');
         }
 
-        await requireStoreAccess(tx, request.auth!, cmd.storeId, ['OWNER', 'MANAGER']);
+        await requireStoreAccess(tx, request.auth!, cmd.storeId, ['OWNER', 'MANAGER', 'CASHIER']);
 
         return runWithIdempotencyTx(
           tx,
@@ -713,12 +725,21 @@ export async function registerSyncRoutes(
                 (s.storeId === null || s.storeId === cmd.storeId),
             );
 
-            if (body.action === 'OVERRIDE' && !isManagerOrOwner) {
-              throw new AppError(
-                403,
-                ERROR_CODES.FORBIDDEN,
-                'Only OWNER or MANAGER can apply OVERRIDE resolution.',
-              );
+            if (!isManagerOrOwner) {
+              if (cmd.actorUserId !== request.auth!.userId) {
+                throw new AppError(
+                  403,
+                  ERROR_CODES.FORBIDDEN,
+                  'Cashiers can only resolve sync conflicts they authored.',
+                );
+              }
+              if (body.action === 'OVERRIDE') {
+                throw new AppError(
+                  403,
+                  ERROR_CODES.FORBIDDEN,
+                  'Only OWNER or MANAGER can apply OVERRIDE resolution.',
+                );
+              }
             }
 
             let resolutionResult: Record<string, unknown> | null = null;
@@ -902,6 +923,88 @@ export async function registerSyncRoutes(
                     );
                   }
                   itemsToSell = clamped;
+
+                  if (
+                    (parsed.paymentMethod === 'CREDIT' || parsed.paymentMethod === 'SPLIT') &&
+                    parsed.customerId
+                  ) {
+                    const [custRow] = await tx
+                      .select()
+                      .from(customers)
+                      .where(
+                        and(
+                          eq(customers.organisationId, orgId),
+                          eq(customers.id, parsed.customerId),
+                          isNull(customers.deletedAt),
+                        ),
+                      )
+                      .for('update')
+                      .limit(1);
+                    if (custRow) {
+                      const availCredit = Math.max(
+                        0,
+                        custRow.creditLimitMinor - custRow.currentBalanceMinor,
+                      );
+                      const [orgRow] = await tx
+                        .select({ taxMode: organisations.taxMode })
+                        .from(organisations)
+                        .where(eq(organisations.id, orgId))
+                        .limit(1);
+                      const taxMode = (orgRow?.taxMode as TaxMode) ?? 'EXCLUSIVE';
+                      const maxTotalAllowed =
+                        availCredit +
+                        (parsed.paymentMethod === 'SPLIT' ? parsed.amountPaidMinor : 0);
+
+                      const creditClamped: typeof itemsToSell = [];
+                      let runningTotal = 0;
+                      for (const it of itemsToSell) {
+                        const p = prodMap.get(it.productId)!;
+                        const factor =
+                          it.inputUnit === p.baseUnit
+                            ? '1.000000'
+                            : (convMap.get(`${p.id}:${it.inputUnit}`) ?? '1.000000');
+                        const factorScaled6 = parseFactorScaled6(factor);
+                        const stepScaled4 = p.allowFractional ? 1_000n : 10_000n;
+                        let candidateQtyScaled4 = parseQuantity4(it.inputQuantity);
+                        while (candidateQtyScaled4 > 0n) {
+                          const converted = convertToBaseUnit({
+                            inputQuantity: formatScaled4(candidateQtyScaled4),
+                            factorToBase: factor,
+                            allowFractional: p.allowFractional,
+                          });
+                          const line = calculateLineAmounts({
+                            unitPriceMinor: BigInt(p.sellingPriceMinor),
+                            qtyBaseScaled4: converted.baseScaled4,
+                            discountMinor: BigInt(it.discountMinor ?? 0),
+                            taxRateBps: p.taxRateBps,
+                            taxMode,
+                          });
+                          if (runningTotal + Number(line.lineTotalMinor) <= maxTotalAllowed) {
+                            runningTotal += Number(line.lineTotalMinor);
+                            creditClamped.push({
+                              ...it,
+                              inputQuantity: formatScaled4(candidateQtyScaled4),
+                            });
+                            break;
+                          }
+                          if (candidateQtyScaled4 <= stepScaled4 || factorScaled6 <= 0n) {
+                            candidateQtyScaled4 = 0n;
+                          } else {
+                            candidateQtyScaled4 -= stepScaled4;
+                          }
+                        }
+                      }
+                      if (creditClamped.length === 0) {
+                        throw new CreditLimitConflictError({
+                          customerId: custRow.id,
+                          creditRequestedMinor: maxTotalAllowed + 1,
+                          creditLimitMinor: custRow.creditLimitMinor,
+                          currentBalanceMinor: custRow.currentBalanceMinor,
+                        });
+                      }
+                      itemsToSell = creditClamped;
+                    }
+                  }
                 }
 
                 // Re-clamp split payment amountPaidMinor if items were reduced
@@ -1007,11 +1110,18 @@ export async function registerSyncRoutes(
                   availByProd.set(pid, net < 0n ? 0n : net);
                 }
 
-                const clampedItems: typeof parsed.items = [];
+                const clampedItems: Array<{
+                  productId: string;
+                  batchId?: string | null;
+                  quantityDelta: string;
+                  countedQuantity?: string;
+                }> = [];
                 for (const it of parsed.items) {
-                  const trimmed = it.quantityDelta.trim();
+                  const trimmed = (it.quantityDelta ?? '0').trim();
                   if (!trimmed.startsWith('-')) {
-                    clampedItems.push(it);
+                    if (it.quantityDelta !== undefined) {
+                      clampedItems.push({ ...it, quantityDelta: it.quantityDelta });
+                    }
                     continue;
                   }
                   const deductReq = parseQuantity4(trimmed.slice(1));

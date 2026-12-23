@@ -353,7 +353,7 @@ describe('@kiranaos/web offline queue, security invariants & routing', () => {
     expect(getDefaultRouteForRole(null, [])).toBe('/login');
     expect(
       getDefaultRouteForRole({ ...baseUser, isPlatformAdmin: true }, []),
-    ).toBe('/stores');
+    ).toBe('/admin/organisations');
     expect(
       getDefaultRouteForRole(baseUser, [
         {
@@ -387,5 +387,16 @@ describe('@kiranaos/web offline queue, security invariants & routing', () => {
         },
       ]),
     ).toBe('/pos');
+    expect(
+      getDefaultRouteForRole(baseUser, [
+        {
+          id: 'm4',
+          organisationId: 'o1',
+          storeId: null,
+          role: 'OWNER',
+          status: 'ACTIVE',
+        },
+      ]),
+    ).toBe('/dashboard');
   });
 });

@@ -435,7 +435,7 @@ export async function handleExports(
       await deps.db.query(
         `INSERT INTO notifications (
            organisation_id, store_id, user_id, type, severity, dedup_key, title, body, meta_json
-         ) VALUES ($1, $2, $3, 'INFO', 'INFO', $4, $5, $6, $7::jsonb)
+         ) VALUES ($1, $2, $3, 'REPORT_READY', 'INFO', $4, $5, $6, $7::jsonb)
          ON CONFLICT (organisation_id, dedup_key) WHERE dedup_key IS NOT NULL
          DO NOTHING`,
         [

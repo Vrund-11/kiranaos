@@ -1,11 +1,15 @@
+import type { TaxMode } from '@kiranaos/contracts';
 import { ROLE_ENUM, type Role } from '@kiranaos/contracts';
 import {
   AlertTriangle,
   Building2,
   CheckCircle2,
+  Copy,
+  Edit3,
   Plus,
   RefreshCw,
   ShieldAlert,
+  UserX,
   Users,
   X,
 } from 'lucide-react';
@@ -16,19 +20,30 @@ import { useSync } from '../lib/sync-engine.js';
 import type { StaffMemberDto, StoreDto } from '../lib/types.js';
 
 export default function StoresPage() {
-  const { stores, refreshStores, hasRole } = useAuth();
+  const { stores, organisation, refreshStores, refreshOrganisation, hasRole } = useAuth();
   const { isOnline } = useSync();
   const isOwner = hasRole('OWNER');
 
   const [staff, setStaff] = useState<StaffMemberDto[]>([]);
   const [loadingStaff, setLoadingStaff] = useState(true);
   const [banner, setBanner] = useState<{ tone: 'error' | 'success'; text: string } | null>(null);
+  const [latestInviteLink, setLatestInviteLink] = useState<string | null>(null);
 
+  // Org settings state
+  const [orgName, setOrgName] = useState('');
+  const [orgTaxMode, setOrgTaxMode] = useState<TaxMode>('INCLUSIVE');
+  const [orgTimezone, setOrgTimezone] = useState('Asia/Kolkata');
+  const [savingOrg, setSavingOrg] = useState(false);
+
+  // Store create/edit state
   const [storeModalOpen, setStoreModalOpen] = useState(false);
+  const [editingStore, setEditingStore] = useState<StoreDto | null>(null);
   const [storeCode, setStoreCode] = useState('');
   const [storeName, setStoreName] = useState('');
   const [storeAddress, setStoreAddress] = useState('');
-  const [creatingStore, setCreatingStore] = useState(false);
+  const [storeTimezone, setStoreTimezone] = useState('Asia/Kolkata');
+  const [storeActive, setStoreActive] = useState(true);
+  const [savingStore, setSavingStore] = useState(false);
 
   const [toggleTarget, setToggleTarget] = useState<StoreDto | null>(null);
   const [toggling, setToggling] = useState(false);
@@ -40,10 +55,24 @@ export default function StoresPage() {
   const [inviteStoreId, setInviteStoreId] = useState('');
   const [inviting, setInviting] = useState(false);
 
+  // Staff edit modal
+  const [editingMember, setEditingMember] = useState<StaffMemberDto | null>(null);
+  const [editRole, setEditRole] = useState<Role>('CASHIER');
+  const [editStoreId, setEditStoreId] = useState('');
+  const [savingMember, setSavingMember] = useState(false);
+
+  useEffect(() => {
+    if (organisation) {
+      setOrgName(organisation.name);
+      setOrgTaxMode(organisation.taxMode);
+      setOrgTimezone(organisation.timezone);
+    }
+  }, [organisation]);
+
   const loadData = useCallback(async () => {
     setLoadingStaff(true);
     try {
-      await refreshStores();
+      await Promise.all([refreshStores(), refreshOrganisation()]);
       const staffRes = await api.listStaff();
       setStaff(staffRes.data ?? []);
     } catch (err) {
@@ -53,38 +82,88 @@ export default function StoresPage() {
     } finally {
       setLoadingStaff(false);
     }
-  }, [refreshStores]);
+  }, [refreshStores, refreshOrganisation]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
-  const handleCreateStore = async (e: FormEvent) => {
+  const handleSaveOrg = async (e: FormEvent) => {
     e.preventDefault();
-    if (!storeCode.trim() || !storeName.trim()) return;
-    setCreatingStore(true);
+    if (!orgName.trim()) return;
+    setSavingOrg(true);
     setBanner(null);
     try {
-      const created = await api.createStore({
-        code: storeCode.trim(),
-        name: storeName.trim(),
-        address: storeAddress.trim() || undefined,
-        timezone: 'Asia/Kolkata',
-        allowNegativeStock: false,
+      await api.updateOrganisation({
+        name: orgName.trim(),
+        taxMode: orgTaxMode,
+        timezone: orgTimezone.trim() || 'Asia/Kolkata',
       });
+      await refreshOrganisation();
+      setBanner({ tone: 'success', text: 'Organisation settings updated.' });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof ApiClientError ? err.message : 'Unable to update organisation.',
+      });
+    } finally {
+      setSavingOrg(false);
+    }
+  };
+
+  const openCreateStoreModal = () => {
+    setEditingStore(null);
+    setStoreCode('');
+    setStoreName('');
+    setStoreAddress('');
+    setStoreTimezone(organisation?.timezone ?? 'Asia/Kolkata');
+    setStoreActive(true);
+    setStoreModalOpen(true);
+  };
+
+  const openEditStoreModal = (s: StoreDto) => {
+    setEditingStore(s);
+    setStoreCode(s.code);
+    setStoreName(s.name);
+    setStoreAddress(s.address ?? '');
+    setStoreTimezone(s.timezone);
+    setStoreActive(s.active);
+    setStoreModalOpen(true);
+  };
+
+  const handleSaveStore = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!storeName.trim() || (!editingStore && !storeCode.trim())) return;
+    setSavingStore(true);
+    setBanner(null);
+    try {
+      if (editingStore) {
+        const updated = await api.updateStore(editingStore.id, {
+          name: storeName.trim(),
+          address: storeAddress.trim() || null,
+          timezone: storeTimezone.trim() || 'Asia/Kolkata',
+          active: storeActive,
+        });
+        setBanner({ tone: 'success', text: `Updated store ${updated.name}.` });
+      } else {
+        const created = await api.createStore({
+          code: storeCode.trim(),
+          name: storeName.trim(),
+          address: storeAddress.trim() || undefined,
+          timezone: storeTimezone.trim() || 'Asia/Kolkata',
+          allowNegativeStock: false,
+        });
+        setBanner({ tone: 'success', text: `Created store ${created.name} (${created.code}).` });
+      }
       setStoreModalOpen(false);
-      setStoreCode('');
-      setStoreName('');
-      setStoreAddress('');
-      setBanner({ tone: 'success', text: `Created store ${created.name} (${created.code}).` });
       await refreshStores();
     } catch (err) {
       setBanner({
         tone: 'error',
-        text: err instanceof ApiClientError ? err.message : 'Unable to create store.',
+        text: err instanceof ApiClientError ? err.message : 'Unable to save store.',
       });
     } finally {
-      setCreatingStore(false);
+      setSavingStore(false);
     }
   };
 
@@ -126,7 +205,7 @@ export default function StoresPage() {
     setInviting(true);
     setBanner(null);
     try {
-      await api.inviteStaff({
+      const created = await api.inviteStaff({
         email: inviteEmail.trim(),
         fullName: inviteName.trim(),
         role: inviteRole,
@@ -135,6 +214,10 @@ export default function StoresPage() {
       setInviteOpen(false);
       setInviteEmail('');
       setInviteName('');
+      if (created.inviteToken) {
+        const link = `${window.location.origin}/accept-invite?token=${encodeURIComponent(created.inviteToken)}`;
+        setLatestInviteLink(link);
+      }
       setBanner({ tone: 'success', text: `Staff invitation created for ${inviteEmail.trim()}.` });
       await loadData();
     } catch (err) {
@@ -144,6 +227,49 @@ export default function StoresPage() {
       });
     } finally {
       setInviting(false);
+    }
+  };
+
+  const handleSaveMember = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingMember) return;
+    const isOrgWideRole = editRole === 'OWNER' || editRole === 'ACCOUNTANT';
+    const resolvedStoreId = isOrgWideRole ? null : editStoreId;
+    if (!isOrgWideRole && !resolvedStoreId) {
+      setBanner({ tone: 'error', text: `Role ${editRole} requires a store.` });
+      return;
+    }
+    setSavingMember(true);
+    setBanner(null);
+    try {
+      await api.updateStaffMembership(editingMember.id, {
+        role: editRole,
+        storeId: resolvedStoreId,
+      });
+      setEditingMember(null);
+      setBanner({ tone: 'success', text: `Updated access for ${editingMember.fullName}.` });
+      await loadData();
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof ApiClientError ? err.message : 'Unable to update staff membership.',
+      });
+    } finally {
+      setSavingMember(false);
+    }
+  };
+
+  const handleRevokeMember = async (m: StaffMemberDto) => {
+    setBanner(null);
+    try {
+      await api.updateStaffMembership(m.id, { status: 'REVOKED' });
+      setBanner({ tone: 'success', text: `Revoked access for ${m.fullName}.` });
+      await loadData();
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof ApiClientError ? err.message : 'Unable to revoke staff membership.',
+      });
     }
   };
 
@@ -171,7 +297,7 @@ export default function StoresPage() {
               <button
                 type="button"
                 disabled={!isOnline}
-                onClick={() => setStoreModalOpen(true)}
+                onClick={openCreateStoreModal}
                 className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-3.5 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155] disabled:opacity-50"
               >
                 <Building2 className="h-4 w-4" />
@@ -212,6 +338,86 @@ export default function StoresPage() {
         </div>
       )}
 
+      {latestInviteLink && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/50 bg-emerald-950/30 p-4 text-xs">
+          <div className="min-w-0 flex-1">
+            <p className="font-bold text-emerald-200">Shareable Staff Invite Link</p>
+            <p className="mt-1 truncate font-mono text-[#F8FAFC]">{latestInviteLink}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              void navigator.clipboard?.writeText(latestInviteLink);
+              setBanner({ tone: 'success', text: 'Invite link copied to clipboard.' });
+            }}
+            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-2 font-semibold hover:bg-[#334155]"
+          >
+            <Copy className="h-4 w-4" />
+            Copy Link
+          </button>
+        </div>
+      )}
+
+      {organisation && (
+        <section className="rounded-xl border border-[#334155] bg-[#0E1223] p-4 space-y-3">
+          <h2 className="font-heading text-base font-bold">Organisation Settings</h2>
+          <form onSubmit={(e) => void handleSaveOrg(e)} className="grid gap-3 sm:grid-cols-12">
+            <div className="sm:col-span-4">
+              <label htmlFor="org-set-name" className="block text-xs font-semibold text-[#94A3B8]">
+                Organisation Name
+              </label>
+              <input
+                id="org-set-name"
+                type="text"
+                disabled={!isOwner}
+                value={orgName}
+                onChange={(e) => setOrgName(e.target.value)}
+                className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC] disabled:opacity-60"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label htmlFor="org-set-tax" className="block text-xs font-semibold text-[#94A3B8]">
+                Tax Mode
+              </label>
+              <select
+                id="org-set-tax"
+                disabled={!isOwner}
+                value={orgTaxMode}
+                onChange={(e) => setOrgTaxMode(e.target.value as TaxMode)}
+                className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC] disabled:opacity-60"
+              >
+                <option value="INCLUSIVE">INCLUSIVE</option>
+                <option value="EXCLUSIVE">EXCLUSIVE</option>
+              </select>
+            </div>
+            <div className="sm:col-span-3">
+              <label htmlFor="org-set-tz" className="block text-xs font-semibold text-[#94A3B8]">
+                Timezone
+              </label>
+              <input
+                id="org-set-tz"
+                type="text"
+                disabled={!isOwner}
+                value={orgTimezone}
+                onChange={(e) => setOrgTimezone(e.target.value)}
+                className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 font-mono text-xs text-[#F8FAFC] disabled:opacity-60"
+              />
+            </div>
+            {isOwner && (
+              <div className="flex items-end sm:col-span-2">
+                <button
+                  type="submit"
+                  disabled={!isOnline || savingOrg}
+                  className="min-h-11 w-full rounded-lg bg-[#EF4444] px-3 py-2 text-xs font-bold text-black disabled:opacity-50"
+                >
+                  {savingOrg ? 'Saving…' : 'Save Org'}
+                </button>
+              </div>
+            )}
+          </form>
+        </section>
+      )}
+
       {/* Stores Grid */}
       <section className="space-y-3">
         <h2 className="font-heading text-base font-bold flex items-center gap-2">
@@ -248,14 +454,24 @@ export default function StoresPage() {
                   </strong>
                 </span>
                 {isOwner && (
-                  <button
-                    type="button"
-                    disabled={!isOnline}
-                    onClick={() => setToggleTarget(s)}
-                    className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold hover:bg-[#334155] disabled:opacity-50"
-                  >
-                    Toggle Policy
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!isOnline}
+                      onClick={() => openEditStoreModal(s)}
+                      className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-1.5 text-xs font-semibold hover:bg-[#334155] disabled:opacity-50"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!isOnline}
+                      onClick={() => setToggleTarget(s)}
+                      className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-1.5 text-xs font-semibold hover:bg-[#334155] disabled:opacity-50"
+                    >
+                      Policy
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
@@ -279,18 +495,19 @@ export default function StoresPage() {
                 <th scope="col" className="px-4 py-3 font-semibold">Role</th>
                 <th scope="col" className="px-4 py-3 font-semibold">Store Scope</th>
                 <th scope="col" className="px-4 py-3 font-semibold">Status</th>
+                {isOwner && <th scope="col" className="px-4 py-3 text-right font-semibold">Actions</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[#1E293B]">
               {loadingStaff ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-6 text-center text-[#94A3B8]">
+                  <td colSpan={isOwner ? 6 : 5} className="px-4 py-6 text-center text-[#94A3B8]">
                     Loading staff directory…
                   </td>
                 </tr>
               ) : staff.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="px-4 py-6 text-center text-[#94A3B8]">
+                  <td colSpan={isOwner ? 6 : 5} className="px-4 py-6 text-center text-[#94A3B8]">
                     No staff memberships visible for your scope.
                   </td>
                 </tr>
@@ -314,12 +531,44 @@ export default function StoresPage() {
                           className={`rounded px-2 py-0.5 text-[10px] font-bold ${
                             m.status === 'ACTIVE'
                               ? 'bg-emerald-950/60 text-emerald-300'
-                              : 'bg-amber-950/60 text-amber-300'
+                              : m.status === 'REVOKED'
+                                ? 'bg-red-950/60 text-red-300'
+                                : 'bg-amber-950/60 text-amber-300'
                           }`}
                         >
                           {m.status}
                         </span>
                       </td>
+                      {isOwner && (
+                        <td className="px-4 py-3 text-right">
+                          {m.status !== 'REVOKED' && (
+                            <div className="inline-flex gap-1.5">
+                              <button
+                                type="button"
+                                disabled={!isOnline}
+                                onClick={() => {
+                                  setEditingMember(m);
+                                  setEditRole(m.role);
+                                  setEditStoreId(m.storeId ?? stores[0]?.id ?? '');
+                                }}
+                                className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-1.5 text-xs font-semibold hover:bg-[#334155] disabled:opacity-50"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                disabled={!isOnline}
+                                onClick={() => void handleRevokeMember(m)}
+                                className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-red-500/40 bg-red-950/40 px-2.5 py-1.5 text-xs font-semibold text-red-200 hover:bg-red-950/70 disabled:opacity-50"
+                              >
+                                <UserX className="h-3.5 w-3.5" />
+                                Revoke
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -339,7 +588,7 @@ export default function StoresPage() {
           <div className="w-full max-w-md rounded-xl border border-[#334155] bg-[#0E1223] p-5 text-[#F8FAFC]">
             <div className="flex items-center justify-between border-b border-[#334155] pb-3">
               <h2 id="create-store-title" className="font-heading text-lg font-bold">
-                Add Store Branch
+                {editingStore ? `Edit Store · ${editingStore.code}` : 'Add Store Branch'}
               </h2>
               <button
                 type="button"
@@ -350,21 +599,23 @@ export default function StoresPage() {
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <form onSubmit={(e) => void handleCreateStore(e)} className="mt-4 space-y-3">
-              <div>
-                <label htmlFor="store-code" className="block text-xs font-semibold text-[#94A3B8]">
-                  Store Code
-                </label>
-                <input
-                  id="store-code"
-                  type="text"
-                  required
-                  value={storeCode}
-                  onChange={(e) => setStoreCode(e.target.value)}
-                  placeholder="indiranagar-2"
-                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 font-mono text-sm text-[#F8FAFC]"
-                />
-              </div>
+            <form onSubmit={(e) => void handleSaveStore(e)} className="mt-4 space-y-3">
+              {!editingStore && (
+                <div>
+                  <label htmlFor="store-code" className="block text-xs font-semibold text-[#94A3B8]">
+                    Store Code
+                  </label>
+                  <input
+                    id="store-code"
+                    type="text"
+                    required
+                    value={storeCode}
+                    onChange={(e) => setStoreCode(e.target.value)}
+                    placeholder="indiranagar-2"
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 font-mono text-sm text-[#F8FAFC]"
+                  />
+                </div>
+              )}
               <div>
                 <label htmlFor="store-name" className="block text-xs font-semibold text-[#94A3B8]">
                   Store Name
@@ -390,6 +641,29 @@ export default function StoresPage() {
                   className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
                 />
               </div>
+              <div>
+                <label htmlFor="store-tz" className="block text-xs font-semibold text-[#94A3B8]">
+                  Timezone
+                </label>
+                <input
+                  id="store-tz"
+                  type="text"
+                  value={storeTimezone}
+                  onChange={(e) => setStoreTimezone(e.target.value)}
+                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 font-mono text-sm text-[#F8FAFC]"
+                />
+              </div>
+              {editingStore && (
+                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={storeActive}
+                    onChange={(e) => setStoreActive(e.target.checked)}
+                    className="h-4 w-4 accent-[#EF4444]"
+                  />
+                  <span>Store Active</span>
+                </label>
+              )}
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -400,10 +674,100 @@ export default function StoresPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={creatingStore}
+                  disabled={savingStore}
                   className="min-h-11 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black disabled:opacity-50"
                 >
-                  {creatingStore ? 'Creating…' : 'Create Store'}
+                  {savingStore ? 'Saving…' : editingStore ? 'Save Changes' : 'Create Store'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {editingMember && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-member-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-[#334155] bg-[#0E1223] p-5 text-[#F8FAFC]">
+            <div className="flex items-center justify-between border-b border-[#334155] pb-3">
+              <h2 id="edit-member-title" className="font-heading text-lg font-bold">
+                Edit Staff Access · {editingMember.fullName}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditingMember(null)}
+                aria-label="Close staff modal"
+                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleSaveMember(e)} className="mt-4 space-y-3">
+              <div>
+                <label htmlFor="edit-role" className="block text-xs font-semibold text-[#94A3B8]">
+                  Role
+                </label>
+                <select
+                  id="edit-role"
+                  value={editRole}
+                  onChange={(e) => {
+                    const next = e.target.value as Role;
+                    setEditRole(next);
+                    if (next === 'OWNER' || next === 'ACCOUNTANT') {
+                      setEditStoreId('');
+                    } else if (!editStoreId) {
+                      setEditStoreId(stores[0]?.id ?? '');
+                    }
+                  }}
+                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC]"
+                >
+                  {ROLE_ENUM.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="edit-store" className="block text-xs font-semibold text-[#94A3B8]">
+                  Store Scope
+                </label>
+                <select
+                  id="edit-store"
+                  disabled={editRole === 'OWNER' || editRole === 'ACCOUNTANT'}
+                  value={editRole === 'OWNER' || editRole === 'ACCOUNTANT' ? '' : editStoreId}
+                  onChange={(e) => setEditStoreId(e.target.value)}
+                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC] disabled:opacity-60"
+                >
+                  {editRole === 'OWNER' || editRole === 'ACCOUNTANT' ? (
+                    <option value="">All Org Stores (Required)</option>
+                  ) : (
+                    stores.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingMember(null)}
+                  className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-4 py-2 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingMember}
+                  className="min-h-11 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black disabled:opacity-50"
+                >
+                  {savingMember ? 'Saving…' : 'Save Access'}
                 </button>
               </div>
             </form>

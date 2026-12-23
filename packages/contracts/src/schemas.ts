@@ -198,7 +198,28 @@ export const CreateStaffInviteSchema = z
 export const UpdateStaffMembershipSchema = z.object({
   role: z.enum(ROLE_ENUM).optional(),
   storeId: UuidSchema.nullable().optional(),
+  storeIds: z.array(UuidSchema).optional(),
   status: z.enum(MEMBERSHIP_STATUS_ENUM).optional(),
+});
+
+export const AdminCreateOrganisationSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  slug: SlugSchema.optional(),
+  currency: CurrencyCodeSchema.default('INR'),
+  taxMode: z.enum(TAX_MODE_ENUM).default('EXCLUSIVE'),
+  timezone: z.string().trim().min(1).max(64).default('Asia/Kolkata'),
+  storeName: z.string().trim().min(2).max(120).default('Main Store'),
+  storeCode: z.string().trim().min(2).max(24).default('MAIN'),
+  ownerEmail: z.string().trim().email().max(254).optional(),
+  ownerFullName: z.string().trim().min(2).max(120).optional(),
+  ownerPassword: z.string().min(10).max(128).optional(),
+});
+
+export const AdminUpdateOrganisationSchema = z.object({
+  status: z.enum(ORG_STATUS_ENUM).optional(),
+  name: z.string().trim().min(2).max(120).optional(),
+  taxMode: z.enum(TAX_MODE_ENUM).optional(),
+  timezone: z.string().trim().min(1).max(64).optional(),
 });
 
 // --- Categories, Suppliers, Products & Batches ---
@@ -218,6 +239,8 @@ export const CreateSupplierSchema = z.object({
   phone: z.string().trim().max(24).optional(),
   email: z.string().trim().email().max(254).optional(),
   address: z.string().trim().max(500).optional(),
+  gstin: z.string().trim().max(24).optional(),
+  notes: z.string().trim().max(1000).optional(),
 });
 
 export const UpdateSupplierSchema = CreateSupplierSchema.partial().extend({
@@ -278,6 +301,23 @@ export const CreatePurchaseOrderSchema = z.object({
     .min(1),
 });
 
+export const UpdatePurchaseOrderSchema = z.object({
+  supplierId: UuidSchema.optional(),
+  notes: z.string().trim().max(1000).nullable().optional(),
+  items: z
+    .array(
+      z.object({
+        productId: UuidSchema,
+        inputUnit: z.string().trim().min(1).max(16),
+        inputQuantity: PositiveQuantitySchema,
+        unitCostMinor: NonNegativeMinorSchema,
+        taxRateBps: TaxRateBpsSchema.default(0),
+      }),
+    )
+    .min(1)
+    .optional(),
+});
+
 export const ReceivePurchaseSchema = z.object({
   storeId: UuidSchema,
   invoiceNumber: z.string().trim().min(1).max(64).optional(),
@@ -296,6 +336,20 @@ export const ReceivePurchaseSchema = z.object({
     .min(1),
 });
 
+export const DirectReceivePurchaseSchema = ReceivePurchaseSchema.extend({
+  supplierId: UuidSchema,
+  notes: z.string().trim().max(1000).optional(),
+});
+
+export const CreateSupplierPaymentSchema = z.object({
+  storeId: UuidSchema,
+  purchaseOrderId: UuidSchema.nullable().optional(),
+  purchaseReceiptId: UuidSchema.nullable().optional(),
+  amountMinor: z.number().int().positive(),
+  method: z.enum(['CASH', 'DIGITAL_MOCK', 'BANK_TRANSFER']),
+  referenceNote: z.string().trim().max(120).optional(),
+});
+
 export const PurchaseQuerySchema = CursorPageQuerySchema.extend({
   storeId: UuidSchema.optional(),
   supplierId: UuidSchema.optional(),
@@ -309,15 +363,21 @@ export const CreateStockAdjustmentSchema = z.object({
   notes: z.string().trim().max(1000).optional(),
   items: z
     .array(
-      z.object({
-        productId: UuidSchema,
-        batchId: UuidSchema.nullable().optional(),
-        quantityDelta: z
-          .string()
-          .regex(/^-?\d{1,12}(\.\d{1,4})?$/)
-          .refine((v) => Number(v) !== 0, 'quantityDelta cannot be zero'),
-        countedQuantity: DecimalQuantitySchema.optional(),
-      }),
+      z
+        .object({
+          productId: UuidSchema,
+          batchId: UuidSchema.nullable().optional(),
+          quantityDelta: z
+            .string()
+            .regex(/^-?\d{1,12}(\.\d{1,4})?$/)
+            .refine((v) => Number(v) !== 0, 'quantityDelta cannot be zero')
+            .optional(),
+          countedQuantity: DecimalQuantitySchema.optional(),
+        })
+        .refine(
+          (v) => v.quantityDelta !== undefined || v.countedQuantity !== undefined,
+          'Either quantityDelta or countedQuantity is required',
+        ),
     )
     .min(1),
 });
@@ -389,9 +449,25 @@ export const VoidSaleSchema = z.object({
   reason: z.string().trim().min(3).max(500),
 });
 
+export const CreateSaleReturnSchema = z.object({
+  reason: z.string().trim().min(3).max(500),
+  refundMethod: z.enum(['CASH', 'DIGITAL_MOCK', 'CREDIT_REVERSAL']).optional(),
+  items: z
+    .array(
+      z.object({
+        saleItemId: UuidSchema,
+        quantity: PositiveQuantitySchema,
+      }),
+    )
+    .min(1),
+});
+
 export const SaleQuerySchema = CursorPageQuerySchema.extend({
   storeId: UuidSchema.optional(),
   paymentStatus: z.enum(PAYMENT_STATUS_ENUM).optional(),
+  paymentMethod: z.enum(PAYMENT_METHOD_ENUM).optional(),
+  status: z.string().trim().optional(),
+  search: z.string().trim().optional(),
   from: IsoDateTimeSchema.optional(),
   to: IsoDateTimeSchema.optional(),
 });

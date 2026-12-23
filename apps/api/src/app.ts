@@ -15,7 +15,12 @@ import { ZodError } from 'zod';
 import { createDbClient, type Database, type DbClient } from './db/client.js';
 import { AppError, formatErrorEnvelope, zodErrorToAppError } from './lib/errors.js';
 import { registerAuthRoutes } from './modules/auth/routes.js';
-import { registerStaffRoutes, registerStoreRoutes } from './modules/stores/routes.js';
+import { registerAdminRoutes } from './modules/admin/routes.js';
+import {
+  registerOrganisationRoutes,
+  registerStaffRoutes,
+  registerStoreRoutes,
+} from './modules/stores/routes.js';
 import { getAllowedOrigins, registerAuthPlugin } from './plugins/auth.js';
 
 export const PINO_REDACT_PATHS = [
@@ -316,6 +321,20 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
           await registerStaffRoutes(staffApp, { db: dbClient.db, env });
         },
         { prefix: '/staff' },
+      );
+
+      await v1.register(
+        async (orgApp) => {
+          await registerOrganisationRoutes(orgApp, { db: dbClient.db, env });
+        },
+        { prefix: '/organisation' },
+      );
+
+      await v1.register(
+        async (adminApp) => {
+          await registerAdminRoutes(adminApp, { db: dbClient.db, env });
+        },
+        { prefix: '/admin' },
       );
 
       if (options.registerCoreModules) {

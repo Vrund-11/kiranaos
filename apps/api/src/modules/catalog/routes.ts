@@ -82,7 +82,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/categories',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const body = CreateCategorySchema.parse(request.body);
@@ -124,7 +124,7 @@ export async function registerCatalogRoutes(
 
   app.patch(
     '/categories/:categoryId',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { categoryId } = z.object({ categoryId: UuidSchema }).parse(request.params);
@@ -214,7 +214,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/suppliers',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const body = CreateSupplierSchema.parse(request.body);
@@ -227,6 +227,8 @@ export async function registerCatalogRoutes(
           phone: body.phone ?? null,
           email: body.email ?? null,
           address: body.address ?? null,
+          gstin: body.gstin ?? null,
+          notes: body.notes ?? null,
         })
         .returning();
       return reply.status(201).send(created);
@@ -235,7 +237,7 @@ export async function registerCatalogRoutes(
 
   app.patch(
     '/suppliers/:supplierId',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { supplierId } = z.object({ supplierId: UuidSchema }).parse(request.params);
@@ -249,6 +251,8 @@ export async function registerCatalogRoutes(
           ...(body.phone !== undefined ? { phone: body.phone } : {}),
           ...(body.email !== undefined ? { email: body.email } : {}),
           ...(body.address !== undefined ? { address: body.address } : {}),
+          ...(body.gstin !== undefined ? { gstin: body.gstin } : {}),
+          ...(body.notes !== undefined ? { notes: body.notes } : {}),
           ...(body.active !== undefined ? { active: body.active } : {}),
         })
         .where(
@@ -497,7 +501,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/products',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const idemKey = extractIdempotencyKey(request, { required: false });
@@ -665,7 +669,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/products/:productId/units',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { productId } = z.object({ productId: UuidSchema }).parse(request.params);
@@ -713,7 +717,7 @@ export async function registerCatalogRoutes(
 
   app.delete(
     '/products/:productId/units/:unitId',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { productId, unitId } = z
@@ -740,7 +744,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/products/:productId/suppliers',
-    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { productId } = z.object({ productId: UuidSchema }).parse(request.params);
@@ -851,13 +855,13 @@ export async function registerCatalogRoutes(
       const orgId = request.auth!.orgId!;
       const body = CreateCustomerSchema.parse(request.body);
       const canSetCreditLimit = request.auth!.roleScopes.some(
-        (s) => s.role === 'OWNER' && s.storeId === null,
+        (s) => s.role === 'OWNER' || s.role === 'MANAGER',
       );
       if (body.creditLimitMinor > 0 && !canSetCreditLimit) {
         throw new AppError(
           403,
           ERROR_CODES.FORBIDDEN,
-          'Only OWNER can set customer creditLimitMinor.',
+          'Only OWNER or MANAGER can set customer creditLimitMinor.',
         );
       }
 
@@ -884,16 +888,6 @@ export async function registerCatalogRoutes(
       const orgId = request.auth!.orgId!;
       const { customerId } = z.object({ customerId: UuidSchema }).parse(request.params);
       const body = UpdateCustomerSchema.parse(request.body);
-      const isOrgWideOwner = request.auth!.roleScopes.some(
-        (s) => s.role === 'OWNER' && s.storeId === null,
-      );
-      if (!isOrgWideOwner && (body.creditLimitMinor !== undefined || body.active !== undefined)) {
-        throw new AppError(
-          403,
-          ERROR_CODES.FORBIDDEN,
-          'Only OWNER can modify customer creditLimitMinor or active status.',
-        );
-      }
 
       const [updated] = await db
         .update(customers)

@@ -32,6 +32,7 @@ export const syncCommands = pgTable(
     deviceSeq: bigint('device_seq', { mode: 'number' }).notNull(),
     commandId: varchar('command_id', { length: 64 }).notNull(),
     commandType: varchar('command_type', { length: 32 }).notNull(),
+    actorUserId: uuid('actor_user_id').references(() => users.id),
     payloadHash: char('payload_hash', { length: 64 }).notNull(),
     payloadJson: jsonb('payload_json').notNull(),
     status: varchar('status', { length: 16 }).notNull(),

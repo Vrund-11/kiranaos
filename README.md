@@ -25,6 +25,12 @@ Lightweight, reliability-first operating system for small shops (kirana / neighb
 ### Inventory & FEFO Batches (`1440×900`)
 ![KiranaOS Inventory FEFO Batches](./docs/images/inventory-batches.png)
 
+### Suppliers & Purchase Orders (`1440×900`)
+![KiranaOS Suppliers & Purchases](./docs/images/suppliers-purchases.png)
+
+### Sales History, Receipts & Partial Returns (`1440×900`)
+![KiranaOS Sales History & Returns](./docs/images/sales-history.png)
+
 ### Customer Credit Ledger (`1440×900`)
 ![KiranaOS Customer Credit Ledger](./docs/images/credit-ledger.png)
 
@@ -49,6 +55,7 @@ Lightweight, reliability-first operating system for small shops (kirana / neighb
 | [docs/DECISIONS.md](./docs/DECISIONS.md) | ADRs (integer paise money, decimal qty, locking, rounding, UUIDs) |
 | [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) | Scale methodology, k6 harness setup, and hardware considerations |
 | [docs/performance/load-test-report.md](./docs/performance/load-test-report.md) | Verified CI benchmarks: Vitest, Playwright, EXPLAIN ANALYZE, and k6 |
+| [docs/GAP-AUDIT-AND-REMEDIATION.md](./docs/GAP-AUDIT-AND-REMEDIATION.md) | Functional, UI, API & offline-sync remediation spec |
 | [docs/kiranaos-prd-techspec.md](./docs/kiranaos-prd-techspec.md) | Original source PRD & technical specification |
 
 ---
@@ -174,14 +181,15 @@ Local service URLs:
 
 ---
 
-## Demo Walkthrough
+## Demo Walkthrough & Operational Flows
 
-1. Sign in as **Owner** (`owner@lakshmi.example`), review branches (`Main Bazaar`, `Station Road`) under **Stores & Staff**, and manage staff roles.
-2. Sign in as **Manager** (`manager@lakshmi.example`) or **Inventory Clerk** (`clerk@lakshmi.example`) to inspect FEFO/FIFO batches in **Inventory** (`Fresh Curd Cup 400g`, `Toned Milk Pouch 500ml`) or receive partial/full supplier **Purchases**.
-3. Sign in as **Cashier** (`cashier@lakshmi.example`) on **POS Terminal** (`/pos`), scan/select items (`F2` search, `F9` payment mode, `Ctrl+Enter` checkout), and issue a receipt.
-4. Toggle **Offline** in browser DevTools → queue a POS sale; header badge updates to `Offline · 1 queued` while preserving commands in IndexedDB.
-5. Restore network → sync engine replays queued commands with idempotent `commandId` protection (duplicate replays return the original sale without double stock deduction); stock conflicts surface in the **Conflict Drawer** rather than overwriting silently.
-6. Inspect **Credit Ledger** (`/credit`) for customer udhaar limits and repayments, and **Reports** (`/reports`) for INR totals, slow/fast movers, cross-store comparison, and BullMQ CSV exports.
+1. **Self-Serve Onboarding, Invites & Multi-Tenant Admin:** Register a new shop at `/register` or sign in as **Owner** (`owner@lakshmi.example`), review branches (`Main Bazaar`, `Station Road`) and store settings under **Stores & Staff** (`/stores`), invite staff with copyable `/accept-invite?token=...` links, and manage or revoke memberships. Sign in as **Platform Admin** (`platform@kiranaos.example`) for cross-org provisioning, suspension, and BullMQ DLQ job replay at `/admin/organisations`.
+2. **Store Operations Dashboard (`/dashboard`):** **Owner** and **Manager** (`manager@lakshmi.example`) land on `/dashboard` for today's sales, low-stock and expiring (`<= 7d` / expired) batch counts, pending offline queue/conflict status, and cross-store comparison.
+3. **Categories, Unit Conversions & Suppliers (`/products`, `/purchases`):** **Owner** and **Manager** create/edit categories, products, pack-to-base unit conversions, and supplier links on `/products`. On `/purchases`, manage suppliers (CRUD + active status), create/edit/submit/cancel purchase orders, receive partial/full or direct deliveries into FEFO batches, and record supplier payments (`OWNER`/`MANAGER`/`ACCOUNTANT`).
+4. **Inventory Batches & Multi-Item Transfers (`/inventory`):** Inspect FEFO/FIFO batches (`Fresh Curd Cup 400g`, `Toned Milk Pouch 500ml`), post batch-targeted or physical-count adjustments, and draft, dispatch, partially receive per-line, or cancel multi-item inter-store stock transfers.
+5. **Cashier POS, Sales History & Partial Returns (`/pos`, `/sales`):** Sign in as **Cashier** (`cashier@lakshmi.example`) on `/pos` (`F2` search, `F4`/`F8`/`F9` checkout shortcuts, `Ctrl+Enter` complete, inline `+ New Customer`), then inspect `/sales` to filter receipts, reprint 80mm bills, view IndexedDB `Saved Offline Receipts`, process line-level partial returns (`CASH`, `DIGITAL_MOCK`, or `CREDIT_REVERSAL`), or void sales (`OWNER`/`MANAGER`).
+6. **Offline Queue & Cashier Conflict Self-Resolution:** Toggle **Offline** in browser DevTools → queue a POS sale (`Offline · 1 queued` in header). Restore network → sync engine replays queued commands with idempotent `commandId` protection; on stock or credit conflicts, cashiers resolve their own conflicts (`ADJUST_QTY` per line, `PARTIAL`, `VOID`, or `Retry`) in the **Conflict Drawer**, while negative-stock/credit overrides stay gated to `OWNER`/`MANAGER` with a required reason.
+7. **Credit Ledger & 4-Tab Operational Reports (`/credit`, `/reports`):** Track customer udhaar limits and repayments on `/credit` (default `0` limit for cashiers; limit editing for `OWNER`/`MANAGER`). On `/reports`, inspect **Sales & Movers**, **Inventory Valuation** (`/reports/inventory`), **Supplier Spend** (`/reports/suppliers`), **Credit Aging** (`/reports/credit-aging`), and **Reorder Hints** (`/reports/reorder-hints`), toggle all-store aggregation, and run auto-polled BullMQ CSV exports (`SALES`, `INVENTORY`, `CREDIT_AGING`, `LEDGER`).
 
 ### Dev-Only Seed Accounts
 

@@ -5,14 +5,25 @@ import {
   CreateStoreSchema,
   CursorPageQuerySchema,
   ERROR_CODES,
+  OUTBOX_EVENT_TYPES,
   ROLE_ENUM,
+  UpdateOrganisationSchema,
+  UpdateStaffMembershipSchema,
   UpdateStoreSchema,
+  UuidSchema,
 } from '@kiranaos/contracts';
-import { and, desc, eq, inArray, isNull, lt, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, ne, or } from 'drizzle-orm';
 import { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { type Database } from '../../db/client.js';
-import { memberships, stores, users } from '../../db/schema/index.js';
+import {
+  memberships,
+  organisations,
+  outboxEvents,
+  refreshSessions,
+  stores,
+  users,
+} from '../../db/schema/index.js';
 import { generateOpaqueToken, hashInviteToken } from '../../lib/crypto.js';
 import { buildCursorPage, decodeCursor } from '../../lib/cursor.js';
 import { AppError } from '../../lib/errors.js';
@@ -207,6 +218,7 @@ export async function registerStaffRoutes(
           role: memberships.role,
           storeId: memberships.storeId,
           status: memberships.status,
+          inviteExpiresAt: memberships.inviteExpiresAt,
           createdAt: memberships.createdAt,
         })
         .from(memberships)
@@ -328,6 +340,23 @@ export async function registerStaffRoutes(
               savedMembership = inserted!;
             }
 
+            await tx.insert(outboxEvents).values({
+              organisationId: orgId,
+              storeId: body.storeId,
+              eventType: OUTBOX_EVENT_TYPES.STAFF_INVITED,
+              aggregateType: 'MEMBERSHIP',
+              aggregateId: savedMembership.id,
+              payloadJson: {
+                membershipId: savedMembership.id,
+                userId: userRow.id,
+                email: userRow.email,
+                fullName: userRow.fullName,
+                role: savedMembership.role,
+                storeId: savedMembership.storeId,
+                inviteExpiresAt: inviteExpiresAt.toISOString(),
+              },
+            });
+
             return {
               id: savedMembership.id,
               userId: userRow.id,
@@ -344,6 +373,180 @@ export async function registerStaffRoutes(
       );
 
       return sendIdempotentReply(reply, outcome);
+    },
+  );
+
+  app.patch(
+    '/:membershipId',
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    async (request, reply) => {
+      const orgId = request.auth!.orgId!;
+      const { membershipId } = z.object({ membershipId: UuidSchema }).parse(request.params);
+      const body = UpdateStaffMembershipSchema.parse(request.body);
+
+      const updated = await db.transaction(async (tx) => {
+        const [existing] = await tx
+          .select()
+          .from(memberships)
+          .where(and(eq(memberships.organisationId, orgId), eq(memberships.id, membershipId)))
+          .for('update')
+          .limit(1);
+
+        if (!existing) {
+          throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Staff membership not found.');
+        }
+
+        const nextRole = body.role ?? (existing.role as (typeof ROLE_ENUM)[number]);
+        const isOrgWideRole = nextRole === 'OWNER' || nextRole === 'ACCOUNTANT';
+
+        let nextStoreId = existing.storeId;
+        if (body.storeId !== undefined) {
+          nextStoreId = body.storeId;
+        } else if (body.storeIds !== undefined) {
+          nextStoreId = body.storeIds[0] ?? null;
+        } else if (body.role !== undefined && isOrgWideRole) {
+          nextStoreId = null;
+        }
+
+        if (isOrgWideRole && nextStoreId !== null) {
+          throw new AppError(
+            400,
+            ERROR_CODES.VALIDATION_ERROR,
+            `${nextRole} membership must have storeId = null.`,
+          );
+        }
+        if (!isOrgWideRole && nextStoreId === null) {
+          throw new AppError(
+            400,
+            ERROR_CODES.VALIDATION_ERROR,
+            `${nextRole} membership requires a storeId.`,
+          );
+        }
+        if (nextStoreId !== null) {
+          await requireStoreAccess(tx, request.auth!, nextStoreId, ['OWNER']);
+        }
+
+        const nextStatus = body.status ?? existing.status;
+        if (
+          existing.role === 'OWNER' &&
+          existing.status === 'ACTIVE' &&
+          (nextStatus === 'REVOKED' || nextRole !== 'OWNER')
+        ) {
+          const otherActiveOwners = await tx
+            .select({ id: memberships.id })
+            .from(memberships)
+            .where(
+              and(
+                eq(memberships.organisationId, orgId),
+                eq(memberships.role, 'OWNER'),
+                eq(memberships.status, 'ACTIVE'),
+                ne(memberships.id, existing.id),
+              ),
+            )
+            .limit(1);
+          if (otherActiveOwners.length === 0) {
+            throw new AppError(
+              409,
+              ERROR_CODES.INVALID_STATE_TRANSITION,
+              'Cannot revoke or demote the last active OWNER of the organisation.',
+            );
+          }
+        }
+
+        const [saved] = await tx
+          .update(memberships)
+          .set({
+            role: nextRole,
+            storeId: nextStoreId,
+            status: nextStatus,
+            ...(nextStatus === 'REVOKED'
+              ? { inviteTokenHash: null, inviteExpiresAt: null }
+              : {}),
+          })
+          .where(eq(memberships.id, existing.id))
+          .returning();
+
+        if (nextStatus === 'REVOKED') {
+          await tx
+            .update(refreshSessions)
+            .set({ revokedAt: new Date() })
+            .where(
+              and(eq(refreshSessions.userId, existing.userId), isNull(refreshSessions.revokedAt)),
+            );
+        }
+
+        const [userRow] = await tx
+          .select({ email: users.email, fullName: users.fullName })
+          .from(users)
+          .where(eq(users.id, existing.userId))
+          .limit(1);
+
+        return {
+          id: saved!.id,
+          userId: saved!.userId,
+          email: userRow?.email ?? '',
+          fullName: userRow?.fullName ?? '',
+          role: saved!.role,
+          storeId: saved!.storeId,
+          status: saved!.status,
+        };
+      });
+
+      return reply.status(200).send(updated);
+    },
+  );
+}
+
+export async function registerOrganisationRoutes(
+  app: FastifyInstance,
+  deps: { db: Database; env: Env },
+): Promise<void> {
+  const { db, env } = deps;
+  const { authenticate, requireRole } = createAuthHelpers(db, env);
+
+  app.get(
+    '/',
+    { preHandler: [authenticate, requireRole(ROLE_ENUM)] },
+    async (request, reply) => {
+      const orgId = request.auth!.orgId;
+      if (!orgId) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Organisation not found.');
+      }
+      const [org] = await db
+        .select()
+        .from(organisations)
+        .where(eq(organisations.id, orgId))
+        .limit(1);
+      if (!org) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Organisation not found.');
+      }
+      return reply.status(200).send(org);
+    },
+  );
+
+  app.patch(
+    '/',
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
+    async (request, reply) => {
+      const orgId = request.auth!.orgId!;
+      const body = UpdateOrganisationSchema.parse(request.body);
+      const [updated] = await db
+        .update(organisations)
+        .set({
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.taxMode !== undefined ? { taxMode: body.taxMode } : {}),
+          ...(body.timezone !== undefined ? { timezone: body.timezone } : {}),
+          ...(body.businessHoursJson !== undefined
+            ? { businessHoursJson: body.businessHoursJson }
+            : {}),
+        })
+        .where(eq(organisations.id, orgId))
+        .returning();
+
+      if (!updated) {
+        throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Organisation not found.');
+      }
+      return reply.status(200).send(updated);
     },
   );
 }

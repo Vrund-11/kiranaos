@@ -217,3 +217,70 @@ export const creditEntries = pgTable(
     ),
   ],
 );
+
+export const saleReturns = pgTable(
+  'sale_returns',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organisationId: uuid('organisation_id')
+      .notNull()
+      .references(() => organisations.id),
+    storeId: uuid('store_id').notNull(),
+    saleId: uuid('sale_id').notNull(),
+    returnNumber: varchar('return_number', { length: 32 }).notNull(),
+    refundMethod: varchar('refund_method', { length: 24 }).notNull(),
+    refundAmountMinor: bigint('refund_amount_minor', { mode: 'number' }).notNull(),
+    reason: text('reason').notNull(),
+    processedBy: uuid('processed_by')
+      .notNull()
+      .references(() => users.id),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique('sale_returns_org_id_uq').on(t.organisationId, t.id),
+    unique('sale_returns_store_num_uq').on(t.storeId, t.returnNumber),
+    foreignKey({
+      columns: [t.organisationId, t.storeId],
+      foreignColumns: [stores.organisationId, stores.id],
+      name: 'sale_returns_org_store_fk',
+    }),
+    foreignKey({
+      columns: [t.organisationId, t.saleId],
+      foreignColumns: [sales.organisationId, sales.id],
+      name: 'sale_returns_org_sale_fk',
+    }),
+    check('sale_returns_amount_chk', sql`refund_amount_minor >= 0`),
+  ],
+);
+
+export const saleReturnItems = pgTable(
+  'sale_return_items',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    organisationId: uuid('organisation_id')
+      .notNull()
+      .references(() => organisations.id),
+    returnId: uuid('return_id').notNull(),
+    saleItemId: uuid('sale_item_id')
+      .notNull()
+      .references(() => saleItems.id),
+    productId: uuid('product_id').notNull(),
+    batchId: uuid('batch_id').references(() => productBatches.id),
+    quantity: numeric('quantity', { precision: 18, scale: 4 }).notNull(),
+    refundMinor: bigint('refund_minor', { mode: 'number' }).notNull(),
+  },
+  (t) => [
+    foreignKey({
+      columns: [t.organisationId, t.returnId],
+      foreignColumns: [saleReturns.organisationId, saleReturns.id],
+      name: 'sale_return_items_org_return_fk',
+    }),
+    foreignKey({
+      columns: [t.organisationId, t.productId],
+      foreignColumns: [products.organisationId, products.id],
+      name: 'sale_return_items_org_product_fk',
+    }),
+    check('sale_return_items_qty_chk', sql`quantity > 0`),
+    check('sale_return_items_refund_chk', sql`refund_minor >= 0`),
+  ],
+);

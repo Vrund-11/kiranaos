@@ -2,14 +2,15 @@ import {
   AlertTriangle,
   CheckCircle2,
   CreditCard,
+  Edit3,
   Plus,
   RefreshCw,
   Search,
   UserPlus,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { api, ApiClientError } from '../lib/api.js';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { api, ApiClientError, isNetworkError } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { formatDateTimeShort, formatINR, parseRupeesToMinor } from '../lib/format.js';
 import { getCustomersSnapshot, upsertCustomersSnapshot } from '../lib/offline-db.js';
@@ -18,13 +19,17 @@ import type { CreditLedgerEntryDto, CustomerDto } from '../lib/types.js';
 
 export default function CreditPage() {
   const { activeStoreId, hasRole } = useAuth();
-  const { isOnline } = useSync();
+  const { isOnline, enqueueCreditPayment } = useSync();
   const canRecordRepayment = hasRole('OWNER', 'MANAGER', 'ACCOUNTANT');
   const canCreateCustomer = hasRole('OWNER', 'MANAGER', 'CASHIER');
+  const canSetLimit = hasRole('OWNER', 'MANAGER');
 
   const [customers, setCustomers] = useState<CustomerDto[]>([]);
   const [search, setSearch] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
+
   const [ledger, setLedger] = useState<CreditLedgerEntryDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [ledgerLoading, setLedgerLoading] = useState(false);
@@ -38,11 +43,15 @@ export default function CreditPage() {
   const [repaying, setRepaying] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState<CustomerDto | null>(null);
   const [custName, setCustName] = useState('');
   const [custPhone, setCustPhone] = useState('');
   const [custAddress, setCustAddress] = useState('');
-  const [custLimitRupees, setCustLimitRupees] = useState('2000.00');
-  const [creating, setCreating] = useState(false);
+  const [custLimitRupees, setCustLimitRupees] = useState(() =>
+    canSetLimit ? '2000.00' : '0.00',
+  );
+  const [custActive, setCustActive] = useState(true);
+  const [savingCust, setSavingCust] = useState(false);
 
   const loadCustomers = useCallback(async () => {
     setLoading(true);
@@ -52,7 +61,7 @@ export default function CreditPage() {
         const rows = res.data ?? [];
         setCustomers(rows);
         await upsertCustomersSnapshot(rows).catch(() => {});
-        if (rows[0] && !selectedId) {
+        if (rows[0] && !selectedIdRef.current) {
           setSelectedId(rows[0].id);
         }
       } else {
@@ -69,7 +78,7 @@ export default function CreditPage() {
     } finally {
       setLoading(false);
     }
-  }, [isOnline, search, selectedId]);
+  }, [isOnline, search]);
 
   useEffect(() => {
     void loadCustomers();
@@ -120,7 +129,25 @@ export default function CreditPage() {
 
     setRepaying(true);
     setBanner(null);
+    const queueOfflineRepayment = async () => {
+      const cmd = await enqueueCreditPayment(selectedCustomer.id, {
+        amountMinor,
+        method: repayMethod,
+        referenceNote: repayNote.trim() || undefined,
+      });
+      setRepayRupees('');
+      setRepayNote('');
+      setBanner({
+        tone: 'info',
+        text: `Offline repayment ${formatINR(amountMinor)} queued as ${cmd.commandId}. Will sync on reconnect.`,
+      });
+    };
+
     try {
+      if (!isOnline) {
+        await queueOfflineRepayment();
+        return;
+      }
       const res = await api.recordCreditPayment(selectedCustomer.id, {
         storeId: activeStoreId,
         amountMinor,
@@ -135,53 +162,89 @@ export default function CreditPage() {
       });
       await Promise.all([loadCustomers(), loadLedger(selectedCustomer.id)]);
     } catch (err) {
-      setBanner({
-        tone: 'error',
-        text: err instanceof ApiClientError ? err.message : 'Failed to record repayment.',
-      });
+      if (isNetworkError(err)) {
+        await queueOfflineRepayment();
+      } else {
+        setBanner({
+          tone: 'error',
+          text: err instanceof ApiClientError ? err.message : 'Failed to record repayment.',
+        });
+      }
     } finally {
       setRepaying(false);
     }
   };
 
-  const handleCreateCustomer = async (e: FormEvent) => {
+  const openCreateCustomerModal = () => {
+    setEditingCustomer(null);
+    setCustName('');
+    setCustPhone('');
+    setCustAddress('');
+    setCustLimitRupees(canSetLimit ? '2000.00' : '0.00');
+    setCustActive(true);
+    setCreateOpen(true);
+  };
+
+  const openEditCustomerModal = (cust: CustomerDto) => {
+    setEditingCustomer(cust);
+    setCustName(cust.name);
+    setCustPhone(cust.phone ?? '');
+    setCustAddress(cust.address ?? '');
+    setCustLimitRupees((cust.creditLimitMinor / 100).toFixed(2));
+    setCustActive(cust.active ?? true);
+    setCreateOpen(true);
+  };
+
+  const handleSaveCustomer = async (e: FormEvent) => {
     e.preventDefault();
     if (!custName.trim()) return;
 
-    let creditLimitMinor: number;
-    try {
-      creditLimitMinor = parseRupeesToMinor(custLimitRupees);
-    } catch (err) {
-      setBanner({
-        tone: 'error',
-        text: err instanceof Error ? err.message : 'Invalid credit limit.',
-      });
-      return;
+    let creditLimitMinor = 0;
+    if (canSetLimit) {
+      try {
+        creditLimitMinor = parseRupeesToMinor(custLimitRupees);
+      } catch (err) {
+        setBanner({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Invalid credit limit.',
+        });
+        return;
+      }
     }
 
-    setCreating(true);
+    setSavingCust(true);
     setBanner(null);
     try {
-      const created = await api.createCustomer({
-        name: custName.trim(),
-        phone: custPhone.trim() || undefined,
-        address: custAddress.trim() || undefined,
-        creditLimitMinor,
-      });
-      setCreateOpen(false);
-      setCustName('');
-      setCustPhone('');
-      setCustAddress('');
-      setSelectedId(created.id);
-      setBanner({ tone: 'success', text: `Added customer ${created.name}.` });
+      if (editingCustomer) {
+        const updated = await api.updateCustomer(editingCustomer.id, {
+          name: custName.trim(),
+          phone: custPhone.trim() || undefined,
+          address: custAddress.trim() || undefined,
+          ...(canSetLimit ? { creditLimitMinor } : {}),
+          active: custActive,
+        });
+        setCreateOpen(false);
+        setEditingCustomer(null);
+        setBanner({ tone: 'success', text: `Updated customer ${updated.name}.` });
+      } else {
+        const created = await api.createCustomer({
+          name: custName.trim(),
+          phone: custPhone.trim() || undefined,
+          address: custAddress.trim() || undefined,
+          creditLimitMinor,
+        });
+        setCreateOpen(false);
+        setSelectedId(created.id);
+        setBanner({ tone: 'success', text: `Added customer ${created.name}.` });
+      }
       await loadCustomers();
     } catch (err) {
       setBanner({
         tone: 'error',
-        text: err instanceof ApiClientError ? err.message : 'Failed to create customer.',
+        text: err instanceof ApiClientError ? err.message : 'Failed to save customer.',
       });
     } finally {
-      setCreating(false);
+      setSavingCust(false);
     }
   };
 
@@ -208,7 +271,7 @@ export default function CreditPage() {
             <button
               type="button"
               disabled={!isOnline}
-              onClick={() => setCreateOpen(true)}
+              onClick={openCreateCustomerModal}
               className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black hover:opacity-90 disabled:opacity-50"
             >
               <UserPlus className="h-4 w-4" />
@@ -327,9 +390,23 @@ export default function CreditPage() {
               <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#334155] pb-3">
                   <div>
-                    <h2 className="font-heading text-lg font-bold">{selectedCustomer.name}</h2>
+                    <div className="flex items-center gap-2">
+                      <h2 className="font-heading text-lg font-bold">{selectedCustomer.name}</h2>
+                      {canSetLimit && (
+                        <button
+                          type="button"
+                          disabled={!isOnline}
+                          onClick={() => openEditCustomerModal(selectedCustomer)}
+                          className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-1 text-xs font-semibold hover:bg-[#334155] disabled:opacity-50"
+                        >
+                          <Edit3 className="h-3.5 w-3.5" />
+                          Edit
+                        </button>
+                      )}
+                    </div>
                     <p className="text-xs text-[#94A3B8]">
-                      {selectedCustomer.phone ?? '—'} · {selectedCustomer.address ?? 'No address'}
+                      {selectedCustomer.phone ?? '—'} · {selectedCustomer.address ?? 'No address'} · Limit{' '}
+                      {formatINR(selectedCustomer.creditLimitMinor)}
                     </p>
                   </div>
                   <div className="text-right tabular-nums">
@@ -395,10 +472,14 @@ export default function CreditPage() {
                     <div className="flex items-end sm:col-span-3">
                       <button
                         type="submit"
-                        disabled={!isOnline || repaying}
+                        disabled={repaying}
                         className="min-h-11 w-full rounded-lg bg-[#EF4444] px-3 py-2 text-xs font-bold text-black hover:opacity-90 disabled:opacity-50"
                       >
-                        {repaying ? 'Saving…' : 'Record Payment'}
+                        {repaying
+                          ? 'Saving…'
+                          : isOnline
+                            ? 'Record Payment'
+                            : 'Queue Offline Payment'}
                       </button>
                     </div>
                   </form>
@@ -480,11 +561,14 @@ export default function CreditPage() {
           <div className="w-full max-w-md rounded-xl border border-[#334155] bg-[#0E1223] p-5 text-[#F8FAFC] shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#334155] pb-3">
               <h2 id="add-customer-title" className="font-heading text-lg font-bold">
-                Add Credit Customer
+                {editingCustomer ? `Edit Customer · ${editingCustomer.name}` : 'Add Credit Customer'}
               </h2>
               <button
                 type="button"
-                onClick={() => setCreateOpen(false)}
+                onClick={() => {
+                  setCreateOpen(false);
+                  setEditingCustomer(null);
+                }}
                 aria-label="Close customer modal"
                 className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B]"
               >
@@ -492,7 +576,7 @@ export default function CreditPage() {
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleCreateCustomer(e)} className="mt-4 space-y-3">
+            <form onSubmit={(e) => void handleSaveCustomer(e)} className="mt-4 space-y-3">
               <div>
                 <label htmlFor="cust-name" className="block text-xs font-semibold text-[#94A3B8]">
                   Customer Name
@@ -530,35 +614,51 @@ export default function CreditPage() {
                   className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
                 />
               </div>
-              <div>
-                <label htmlFor="cust-limit" className="block text-xs font-semibold text-[#94A3B8]">
-                  Credit Limit (₹)
+              {canSetLimit && (
+                <div>
+                  <label htmlFor="cust-limit" className="block text-xs font-semibold text-[#94A3B8]">
+                    Credit Limit (₹)
+                  </label>
+                  <input
+                    id="cust-limit"
+                    type="text"
+                    inputMode="decimal"
+                    value={custLimitRupees}
+                    onChange={(e) => setCustLimitRupees(e.target.value)}
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums"
+                  />
+                </div>
+              )}
+              {editingCustomer && (
+                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={custActive}
+                    onChange={(e) => setCustActive(e.target.checked)}
+                    className="h-4 w-4 accent-[#EF4444]"
+                  />
+                  <span>Active Customer</span>
                 </label>
-                <input
-                  id="cust-limit"
-                  type="text"
-                  inputMode="decimal"
-                  value={custLimitRupees}
-                  onChange={(e) => setCustLimitRupees(e.target.value)}
-                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums"
-                />
-              </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setCreateOpen(false)}
+                  onClick={() => {
+                    setCreateOpen(false);
+                    setEditingCustomer(null);
+                  }}
                   className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-4 py-2 text-xs font-semibold"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={creating}
+                  disabled={savingCust}
                   className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black hover:opacity-90 disabled:opacity-50"
                 >
                   <Plus className="h-4 w-4" />
-                  {creating ? 'Adding…' : 'Add Customer'}
+                  {savingCust ? 'Saving…' : editingCustomer ? 'Save Customer' : 'Add Customer'}
                 </button>
               </div>
             </form>
