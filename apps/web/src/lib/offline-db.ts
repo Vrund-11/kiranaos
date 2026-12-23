@@ -414,13 +414,30 @@ export async function clearLocalReceiptsOnLogout(
   await db.clear('local_receipts');
 }
 
+export async function clearSensitiveSnapshotsOnLogout(
+  dbArg?: IDBPDatabase<KiranaOfflineSchema>,
+): Promise<void> {
+  const db = dbArg ?? (await getOfflineDb());
+  await Promise.all([
+    db.clear('local_receipts'),
+    db.clear('catalog_snapshot'),
+    db.clear('stock_snapshot'),
+    db.clear('customers_snapshot'),
+  ]);
+  const tx = db.transaction('sync_meta', 'readwrite');
+  await tx.store.delete('lastSyncCursor');
+  await tx.store.delete('lastSyncedAt');
+  await tx.done;
+}
+
 /**
  * Computes pending local quantity deductions per productId for a store from LOCAL_QUEUED commands
- * so POS tiles show estimated available stock while offline.
+ * so POS tiles show estimated available stock while offline, scaled by unit conversion factors.
  */
 export function computePendingDeductionsByProduct(
   commands: readonly OfflineCommandRecord[],
   storeId: string,
+  productsById?: ReadonlyMap<string, ProductDto>,
 ): Map<string, number> {
   const map = new Map<string, number>();
   for (const cmd of commands) {
@@ -434,11 +451,20 @@ export function computePendingDeductionsByProduct(
     const items = Array.isArray(cmd.payload.items) ? cmd.payload.items : [];
     for (const raw of items) {
       if (raw && typeof raw === 'object') {
-        const item = raw as { productId?: unknown; inputQuantity?: unknown };
+        const item = raw as { productId?: unknown; inputQuantity?: unknown; inputUnit?: unknown };
         if (typeof item.productId === 'string') {
           const qty = Number(item.inputQuantity ?? 0);
           if (Number.isFinite(qty) && qty > 0) {
-            map.set(item.productId, (map.get(item.productId) ?? 0) + qty);
+            let factor = 1;
+            const prod = productsById?.get(item.productId);
+            if (prod && typeof item.inputUnit === 'string' && item.inputUnit !== prod.baseUnit) {
+              const conv = prod.unitConversions?.find((u) => u.unitCode === item.inputUnit);
+              const parsedFactor = conv ? Number(conv.factorToBase) : 1;
+              if (Number.isFinite(parsedFactor) && parsedFactor > 0) {
+                factor = parsedFactor;
+              }
+            }
+            map.set(item.productId, (map.get(item.productId) ?? 0) + qty * factor);
           }
         }
       }

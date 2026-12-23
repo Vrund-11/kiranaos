@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import {
   calculateLineAmounts,
   convertToBaseUnit,
@@ -11,6 +12,8 @@ import { buildCursorPage, decodeCursor, encodeCursor } from '../src/lib/cursor.j
 import { canonicalJsonStringify, hashRequestPayload } from '../src/lib/idempotency.js';
 import { createPresignedS3Url, detectAllowedInvoiceMime } from '../src/lib/s3.js';
 import { selectFefoOrFifoBatches, sortStockLockKeys } from '../src/lib/stock-tx.js';
+import { verifyAccessToken } from '../src/lib/crypto.js';
+import { getAllowedOrigins } from '../src/plugins/auth.js';
 
 describe('core domain & lib unit tests', () => {
   it('selects batches in FEFO order and excludes expired or same-day expiring batches', () => {
@@ -166,5 +169,51 @@ describe('core domain & lib unit tests', () => {
     expect(url).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
     expect(url).toContain('X-Amz-Signature=');
     expect(url).toContain('invoices/org1/store1/sample.pdf');
+
+    const getUrl = createPresignedS3Url(env, {
+      method: 'GET',
+      objectKey: 'invoices/org1/store1/sample.pdf',
+      expiresInSec: 300,
+      responseContentDisposition: 'attachment; filename="invoice.pdf"',
+      responseContentType: 'application/pdf',
+    });
+    expect(getUrl).toContain('response-content-disposition=attachment');
+    expect(getUrl).toContain('response-content-type=application%2Fpdf');
+
+    expect(() =>
+      createPresignedS3Url(env, { method: 'GET', objectKey: 'invoices/../secret.pdf' }),
+    ).toThrow();
+    expect(() =>
+      createPresignedS3Url(env, { method: 'GET', objectKey: 'invoices\\secret.pdf' }),
+    ).toThrow();
+  });
+
+  it('rejects JWTs with non-HS256 alg/typ or malformed claims and expands dev localhost origins', () => {
+    const secret = 'test_secret_with_at_least_32_characters_here';
+    const b64 = (v: unknown) => Buffer.from(JSON.stringify(v), 'utf8').toString('base64url');
+    const badHeader = b64({ alg: 'none', typ: 'JWT' });
+    const goodPayload = b64({
+      sub: 'u1',
+      orgId: 'o1',
+      sid: 's1',
+      roleScopes: [],
+      isPlatformAdmin: false,
+      iat: Math.floor(Date.now() / 1000),
+      exp: Math.floor(Date.now() / 1000) + 60,
+    });
+    const sig = crypto
+      .createHmac('sha256', secret)
+      .update(`${badHeader}.${goodPayload}`)
+      .digest('base64url');
+    expect(verifyAccessToken(`${badHeader}.${goodPayload}.${sig}`, secret)).toEqual({
+      ok: false,
+      reason: 'INVALID',
+    });
+
+    const devEnv = loadEnv({ NODE_ENV: 'development', WEB_ORIGIN: 'http://localhost:5173' });
+    expect(getAllowedOrigins(devEnv)).toEqual([
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+    ]);
   });
 });

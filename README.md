@@ -97,7 +97,7 @@ Copy `.env.example` → `.env` (never commit `.env`). Full annotated `.env.examp
 | `JWT_REFRESH_PEPPER` | dev placeholder (32+ chars) | Yes (secret) | HMAC pepper for refresh hashes |
 | `MINIO_ENDPOINT` | `http://localhost:9000` | Yes | Local S3-compatible endpoint |
 | `MINIO_ACCESS_KEY` / `MINIO_SECRET_KEY` | `minioadmin` / `minioadmin` | Yes (secret) | Invoice upload storage |
-| `MINIO_BUCKET` | `kirana-invoices` | Yes | Private invoice bucket |
+| `MINIO_BUCKET` | `kiranaos-invoices` | Yes | Private invoice bucket |
 | `SMTP_HOST` / `SMTP_PORT` | `localhost` / `1025` | Yes | Mailpit local capture |
 | `OCR_ENABLED` | `false` | Optional | Gate Tesseract/Ollama OCR jobs |
 | `OLLAMA_URL` | `http://localhost:11434` | Optional | Local LLM summary / OCR assist |
@@ -178,7 +178,7 @@ Planned local URLs:
 | `extension "pg_trgm" does not exist` | App DB role lacks privilege | Run migrations via `DATABASE_MIGRATE_URL` (superuser/owner) |
 | API returns `503` on `/ready` | Postgres or Redis not healthy yet | Wait for `docker compose ps` healthy status; check container logs |
 | `401` immediately after login in browser | Cookie blocked across mismatching origin/protocol | Match `WEB_ORIGIN` with browser URL (`localhost` vs `127.0.0.1`) |
-| Invoice upload fails | MinIO bucket missing | Run `npm run infra:init` (creates private `kirana-invoices` bucket) |
+| Invoice upload fails | MinIO bucket missing | Run `npm run infra:init` (creates private `kiranaos-invoices` bucket) |
 | Stale offline queue after schema reset | Browser IndexedDB still holds old commands | Clear site data / use "Export & Clear Local Queue" in DevTools (never in production without review) |
 | OCR job stuck or skipped | `OCR_ENABLED=false` or Ollama stopped | Expected by default; fall back to manual purchase entry |
 

@@ -78,6 +78,7 @@ export interface SupplierDto {
 
 export interface UnitConversionDto {
   id: string;
+  productId?: string;
   unitCode: string;
   factorToBase: string;
   barcode?: string | null;
@@ -178,10 +179,12 @@ export interface CreditLedgerEntryDto {
   id: string;
   customerId: string;
   storeId: string | null;
-  entryType: CreditEntryType;
+  type?: CreditEntryType;
+  entryType?: CreditEntryType;
   amountMinor: number;
   balanceAfterMinor: number;
-  referenceNote: string | null;
+  notes?: string | null;
+  referenceNote?: string | null;
   saleId?: string | null;
   createdAt: string;
 }
@@ -198,10 +201,12 @@ export interface SaleItemDto {
 }
 
 export interface SaleDto {
+  id?: string;
   saleId: string;
   receiptNumber: string;
   storeId?: string;
   customerId?: string | null;
+  status?: string;
   currency: string;
   taxMode: TaxMode;
   subtotalMinor: number;
@@ -224,8 +229,17 @@ export interface PurchaseOrderItemDto {
   inputUnit: string;
   inputQuantity: string;
   receivedQuantity?: string;
+  receivedQtyBase?: string;
   unitCostMinor: number;
   taxRateBps: number;
+}
+
+export interface PurchaseReceiptSummaryDto {
+  id: string;
+  invoiceNumber?: string | null;
+  invoiceFileId?: string | null;
+  totalAmountMinor: number;
+  receivedAt: string;
 }
 
 export interface PurchaseOrderDto {
@@ -236,8 +250,10 @@ export interface PurchaseOrderDto {
   supplierName?: string;
   status: PurchaseOrderStatus;
   notes?: string | null;
+  expectedTotalMinor?: number;
   totalAmountMinor?: number;
   items: PurchaseOrderItemDto[];
+  receipts?: PurchaseReceiptSummaryDto[];
   createdAt: string;
 }
 
@@ -268,7 +284,8 @@ export interface NotificationDto {
   type: NotificationType;
   severity: NotificationSeverity;
   title: string;
-  message: string;
+  body?: string;
+  message?: string;
   storeId: string | null;
   readAt: string | null;
   createdAt: string;

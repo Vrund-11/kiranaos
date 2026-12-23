@@ -114,6 +114,15 @@ export default function StoresPage() {
   const handleInviteStaff = async (e: FormEvent) => {
     e.preventDefault();
     if (!inviteEmail.trim() || !inviteName.trim()) return;
+    const isOrgWideRole = inviteRole === 'OWNER' || inviteRole === 'ACCOUNTANT';
+    const resolvedStoreId = isOrgWideRole ? null : inviteStoreId;
+    if (!isOrgWideRole && !resolvedStoreId) {
+      setBanner({
+        tone: 'error',
+        text: `Role ${inviteRole} must be assigned to a specific store.`,
+      });
+      return;
+    }
     setInviting(true);
     setBanner(null);
     try {
@@ -121,12 +130,12 @@ export default function StoresPage() {
         email: inviteEmail.trim(),
         fullName: inviteName.trim(),
         role: inviteRole,
-        storeId: inviteStoreId || null,
+        storeId: resolvedStoreId,
       });
       setInviteOpen(false);
       setInviteEmail('');
       setInviteName('');
-      setBanner({ tone: 'success', text: `Staff invitation sent to ${inviteEmail.trim()}.` });
+      setBanner({ tone: 'success', text: `Staff invitation created for ${inviteEmail.trim()}.` });
       await loadData();
     } catch (err) {
       setBanner({
@@ -498,7 +507,15 @@ export default function StoresPage() {
                   <select
                     id="inv-role"
                     value={inviteRole}
-                    onChange={(e) => setInviteRole(e.target.value as Role)}
+                    onChange={(e) => {
+                      const nextRole = e.target.value as Role;
+                      setInviteRole(nextRole);
+                      if (nextRole === 'OWNER' || nextRole === 'ACCOUNTANT') {
+                        setInviteStoreId('');
+                      } else if (!inviteStoreId) {
+                        setInviteStoreId(stores[0]?.id ?? '');
+                      }
+                    }}
                     className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC]"
                   >
                     {ROLE_ENUM.map((r) => (
@@ -514,16 +531,20 @@ export default function StoresPage() {
                   </label>
                   <select
                     id="inv-store"
-                    value={inviteStoreId}
+                    value={inviteRole === 'OWNER' || inviteRole === 'ACCOUNTANT' ? '' : inviteStoreId}
+                    disabled={inviteRole === 'OWNER' || inviteRole === 'ACCOUNTANT'}
                     onChange={(e) => setInviteStoreId(e.target.value)}
-                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC]"
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC] disabled:opacity-60"
                   >
-                    <option value="">All Org Stores</option>
-                    {stores.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
+                    {inviteRole === 'OWNER' || inviteRole === 'ACCOUNTANT' ? (
+                      <option value="">All Org Stores (Required)</option>
+                    ) : (
+                      stores.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
               </div>

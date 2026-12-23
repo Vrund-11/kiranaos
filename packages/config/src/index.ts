@@ -60,6 +60,9 @@ export const envSchema = z
 
     SMTP_HOST: z.string().min(1).default('localhost'),
     SMTP_PORT: z.coerce.number().int().positive().default(1025),
+    SMTP_SECURE: booleanFromString(false),
+    SMTP_USER: z.string().min(1).optional(),
+    SMTP_PASS: z.string().min(1).optional(),
     SMTP_FROM: z.string().email().default('noreply@kiranaos.local'),
 
     OCR_ENABLED: booleanFromString(false),
@@ -116,6 +119,92 @@ export const envSchema = z
         code: z.ZodIssueCode.custom,
         path: ['WEB_ORIGIN'],
         message: 'Production WEB_ORIGIN cannot be wildcard *',
+      });
+    }
+    const isLocalHost = (host: string) =>
+      host === 'localhost' || host === '127.0.0.1' || host === '::1';
+
+    for (const origin of data.WEB_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)) {
+      try {
+        const u = new URL(origin);
+        if (u.protocol !== 'https:' && !isLocalHost(u.hostname)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['WEB_ORIGIN'],
+            message: 'Production WEB_ORIGIN must use https:// for non-localhost origins',
+          });
+        }
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['WEB_ORIGIN'],
+          message: `Invalid WEB_ORIGIN URL: ${origin}`,
+        });
+      }
+    }
+
+    try {
+      const dbUrl = new URL(data.DATABASE_URL);
+      const sslMode = dbUrl.searchParams.get('sslmode');
+      if (sslMode === 'disable') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['DATABASE_URL'],
+          message: 'Production DATABASE_URL cannot disable TLS (sslmode=disable)',
+        });
+      } else if (!isLocalHost(dbUrl.hostname) && !['require', 'verify-ca', 'verify-full'].includes(sslMode ?? '')) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['DATABASE_URL'],
+          message: 'Production DATABASE_URL must require TLS (sslmode=require|verify-ca|verify-full)',
+        });
+      }
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['DATABASE_URL'],
+        message: 'Invalid DATABASE_URL',
+      });
+    }
+
+    try {
+      const redisUrl = new URL(data.REDIS_URL);
+      if (!isLocalHost(redisUrl.hostname) && redisUrl.protocol !== 'rediss:') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['REDIS_URL'],
+          message: 'Production REDIS_URL must use rediss:// TLS for non-localhost hosts',
+        });
+      }
+    } catch {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['REDIS_URL'],
+        message: 'Invalid REDIS_URL',
+      });
+    }
+
+    const minioUrl = new URL(data.MINIO_ENDPOINT);
+    if (!isLocalHost(minioUrl.hostname) && minioUrl.protocol !== 'https:') {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['MINIO_ENDPOINT'],
+        message: 'Production MINIO_ENDPOINT must use https:// for non-localhost hosts',
+      });
+    }
+
+    if (!isLocalHost(data.SMTP_HOST) && !data.SMTP_SECURE && data.SMTP_PORT !== 465 && data.SMTP_PORT !== 587) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SMTP_SECURE'],
+        message: 'Production SMTP must enable TLS (SMTP_SECURE=true or port 465/587)',
+      });
+    }
+    if ((data.SMTP_USER && !data.SMTP_PASS) || (!data.SMTP_USER && data.SMTP_PASS)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['SMTP_PASS'],
+        message: 'SMTP_USER and SMTP_PASS must both be provided together',
       });
     }
   });

@@ -39,6 +39,12 @@ export default function ReportsPage() {
   const [storeComparison, setStoreComparison] = useState<StoreComparisonRowDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{ tone: 'error' | 'success'; text: string } | null>(null);
+  const [lastExportJob, setLastExportJob] = useState<{
+    jobId: string;
+    reportType: string;
+    status: string;
+    downloadUrl: string | null;
+  } | null>(null);
 
   const loadReports = useCallback(async () => {
     if (!isOnline) {
@@ -90,6 +96,12 @@ export default function ReportsPage() {
         from: fromDate,
         to: toDate,
       });
+      setLastExportJob({
+        jobId: res.jobId,
+        reportType,
+        status: res.status,
+        downloadUrl: null,
+      });
       setBanner({
         tone: 'success',
         text: `CSV export (${reportType}) queued — Job ${res.jobId} (${res.status}).`,
@@ -98,6 +110,30 @@ export default function ReportsPage() {
       setBanner({
         tone: 'error',
         text: err instanceof ApiClientError ? err.message : 'Export queue failed.',
+      });
+    }
+  };
+
+  const handleCheckExport = async () => {
+    if (!lastExportJob) return;
+    setBanner(null);
+    try {
+      const res = await api.getExportStatus(lastExportJob.jobId);
+      setLastExportJob((prev) =>
+        prev ? { ...prev, status: res.status, downloadUrl: res.downloadUrl } : null,
+      );
+      if (res.downloadUrl) {
+        window.open(res.downloadUrl, '_blank', 'noopener,noreferrer');
+      } else {
+        setBanner({
+          tone: 'success',
+          text: `Export job ${res.jobId} status: ${res.status}`,
+        });
+      }
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof ApiClientError ? err.message : 'Unable to check export status.',
       });
     }
   };
@@ -216,6 +252,19 @@ export default function ReportsPage() {
               Export {type}
             </button>
           ))}
+          {lastExportJob && (
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={() => void handleCheckExport()}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#EF4444] px-3 py-2 text-xs font-bold text-black hover:opacity-90 disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {lastExportJob.downloadUrl
+                ? `Download ${lastExportJob.reportType} CSV`
+                : `Check Export (${lastExportJob.status})`}
+            </button>
+          )}
         </div>
       </div>
 

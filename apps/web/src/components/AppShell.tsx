@@ -16,6 +16,7 @@ import {
 import { useState, type ReactNode } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth.js';
+import { useSync } from '../lib/sync-engine.js';
 import { ConflictDrawer } from './ConflictDrawer.js';
 import { SyncStatusControls } from './SyncStatusControls.js';
 
@@ -74,6 +75,7 @@ const NAV_ITEMS: NavItem[] = [
 export function AppShell({ children }: { children: ReactNode }) {
   const { user, organisation, stores, activeStoreId, activeRole, setActiveStoreId, logout } =
     useAuth();
+  const { queuedCommands, conflictCommands } = useSync();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const navigate = useNavigate();
 
@@ -84,6 +86,16 @@ export function AppShell({ children }: { children: ReactNode }) {
   });
 
   const handleLogout = async () => {
+    const unsyncedCount = queuedCommands.length + conflictCommands.length;
+    if (
+      unsyncedCount > 0 &&
+      typeof window !== 'undefined' &&
+      !window.confirm(
+        `You have ${unsyncedCount} unsynced offline command(s) in IndexedDB. They will remain preserved safely, but cached snapshots will be cleared. Continue sign out?`,
+      )
+    ) {
+      return;
+    }
     await logout();
     navigate('/login');
   };

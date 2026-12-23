@@ -2,11 +2,13 @@ import type { Logger } from 'pino';
 import type { Queryable } from './db.js';
 
 const SENSITIVE_KEY_PATTERN =
-  /(password|secret|token|authorization|cookie|api[-_]?key|pepper|private[-_]?key|credential|phone|email|address|invoicefilebytes|database[-_]?url|redis[-_]?url)/i;
+  /(password|secret|token|authorization|cookie|api[-_]?key|pepper|private[-_]?key|credential|phone|email|address|invoicefilebytes|database[-_]?url|redis[-_]?url|minio[-_]?secret|smtp[-_]?pass|invite[-_]?token|access[-_]?key|signature)/i;
 
 const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g;
 const BEARER_PATTERN = /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi;
 const URL_CREDENTIAL_PATTERN = /([a-z][a-z0-9+.-]*:\/\/[^:\s/@]*:)([^@\s/]+)(@)/gi;
+const URL_QUERY_SECRET_PATTERN =
+  /([?&](?:X-Amz-Signature|X-Amz-Credential|token|secret|password|api_key|apiKey|signature|access_token|refresh_token)=)([^&\s]+)/gi;
 
 const MAX_REDACT_DEPTH = 12;
 
@@ -14,6 +16,7 @@ export function redactStringSecrets(input: string): string {
   return input
     .replace(BEARER_PATTERN, '$1[REDACTED]')
     .replace(URL_CREDENTIAL_PATTERN, '$1[REDACTED]$3')
+    .replace(URL_QUERY_SECRET_PATTERN, '$1[REDACTED]')
     .replace(JWT_PATTERN, '[REDACTED_JWT]');
 }
 
@@ -33,6 +36,8 @@ export function redactSecrets<T>(
   }
 
   if (value instanceof Error) {
+    if (seen.has(value)) return '[CIRCULAR]';
+    seen.add(value);
     const errRecord: Record<string, unknown> = {
       name: value.name,
       message: redactStringSecrets(value.message),
@@ -40,6 +45,18 @@ export function redactSecrets<T>(
     const code = (value as { code?: unknown }).code;
     if (typeof code === 'string' || typeof code === 'number') {
       errRecord.code = code;
+    }
+    const cause = (value as { cause?: unknown }).cause;
+    if (cause !== undefined) {
+      errRecord.cause = redactSecrets(cause, seen, depth + 1);
+    }
+    for (const [k, v] of Object.entries(value as unknown as Record<string, unknown>)) {
+      if (k === 'name' || k === 'message' || k === 'code' || k === 'cause' || k === 'stack') {
+        continue;
+      }
+      errRecord[k] = SENSITIVE_KEY_PATTERN.test(k)
+        ? '[REDACTED]'
+        : redactSecrets(v, seen, depth + 1);
     }
     return errRecord;
   }
@@ -92,10 +109,13 @@ export async function recordDeadLetterJob(
   input: DeadLetterInput,
 ): Promise<DeadLetterResult> {
   const redactedPayload = redactSecrets(input.payload);
-  const errorMessage =
+  const rawErrorMsg =
     input.error instanceof Error
       ? redactStringSecrets(input.error.message)
       : redactStringSecrets(String(input.error));
+  const errorMessage = rawErrorMsg.slice(0, 500);
+  const redactedError =
+    input.error instanceof Error ? redactSecrets(input.error) : errorMessage;
 
   logger.error(
     {
@@ -107,6 +127,7 @@ export async function recordDeadLetterJob(
       storeId: input.storeId ?? null,
       attemptsMade: input.attemptsMade,
       errorMessage,
+      err: redactedError,
       payload: redactedPayload,
     },
     'Job moved to dead-letter queue',
@@ -143,7 +164,7 @@ export async function recordDeadLetterJob(
   if (input.organisationId) {
     const dedupKey = `dlq:${input.queueName}:${input.jobId}`.slice(0, 160);
     const title = `Background job failed: ${input.queueName}`.slice(0, 140);
-    const body = `Job ${input.jobId} failed after ${input.attemptsMade} attempts: ${errorMessage}`;
+    const body = `Job ${input.jobId} failed after ${input.attemptsMade} attempts. Check worker logs for details.`;
     const meta = {
       queueName: input.queueName,
       jobId: input.jobId,

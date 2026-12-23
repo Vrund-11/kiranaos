@@ -14,7 +14,11 @@ import {
   setAccessToken,
   type AuthSessionResponse,
 } from './api.js';
-import { clearLocalReceiptsOnLogout, getSyncMetadata } from './offline-db.js';
+import {
+  clearSensitiveSnapshotsOnLogout,
+  getSyncMetadata,
+  listOfflineCommands,
+} from './offline-db.js';
 import type { AuthMembership, AuthOrganisation, AuthUser, StoreDto } from './types.js';
 
 interface AuthContextValue {
@@ -141,7 +145,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setMemberships([]);
       setStores([]);
       setActiveStoreIdState(null);
-      await clearLocalReceiptsOnLogout().catch(() => {});
+      const unsynced = await listOfflineCommands().catch(() => []);
+      const pendingCount = unsynced.filter(
+        (c) => c.status === 'LOCAL_QUEUED' || c.status === 'IN_FLIGHT' || c.status === 'CONFLICT',
+      ).length;
+      if (pendingCount > 0 && typeof console !== 'undefined') {
+        console.warn(
+          `[KiranaOS] Logging out with ${pendingCount} unsynced offline command(s) preserved safely in IndexedDB.`,
+        );
+      }
+      await clearSensitiveSnapshotsOnLogout().catch(() => {});
     }
   }, []);
 

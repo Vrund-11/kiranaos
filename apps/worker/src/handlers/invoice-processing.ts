@@ -30,7 +30,9 @@ export interface MatchedInvoiceLine {
 }
 
 export interface InvoiceProcessingJobPayload {
-  uploadedFileId: string;
+  uploadedFileId?: string;
+  fileId?: string;
+  aggregateId?: string;
   organisationId: string;
   storeId?: string;
   rawText?: string;
@@ -211,6 +213,17 @@ export async function handleInvoiceProcessing(
   },
   payload: InvoiceProcessingJobPayload,
 ): Promise<InvoiceProcessingResult> {
+  const targetFileId = payload.uploadedFileId ?? payload.fileId ?? payload.aggregateId ?? '';
+  if (!targetFileId) {
+    return {
+      uploadedFileId: '',
+      ocrStatus: 'NOT_FOUND',
+      matchedCount: 0,
+      totalLines: 0,
+      aiUsed: false,
+    };
+  }
+
   const fileRes = await deps.db.query<{
     id: string;
     organisation_id: string;
@@ -221,13 +234,13 @@ export async function handleInvoiceProcessing(
     `SELECT id, organisation_id, object_key, ocr_status, ocr_draft_json
      FROM uploaded_files
      WHERE id = $1 AND organisation_id = $2`,
-    [payload.uploadedFileId, payload.organisationId],
+    [targetFileId, payload.organisationId],
   );
 
   const file = fileRes.rows[0];
   if (!file) {
     return {
-      uploadedFileId: payload.uploadedFileId,
+      uploadedFileId: targetFileId,
       ocrStatus: 'NOT_FOUND',
       matchedCount: 0,
       totalLines: 0,

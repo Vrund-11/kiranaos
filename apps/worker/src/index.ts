@@ -45,6 +45,10 @@ export async function startWorker(
     host: config.env.SMTP_HOST,
     port: config.env.SMTP_PORT,
     from: config.env.SMTP_FROM,
+    secure: config.env.SMTP_SECURE,
+    user: config.env.SMTP_USER,
+    pass: config.env.SMTP_PASS,
+    nodeEnv: config.env.NODE_ENV,
   });
 
   const connection = buildRedisConnectionOptions(config.env.REDIS_URL);

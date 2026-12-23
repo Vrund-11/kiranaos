@@ -506,4 +506,117 @@ describe.skipIf(!dbAvailable)('auth, RBAC, isolation & trigger integration tests
     expect(joined).not.toContain('secret-bearer-should-be-redacted');
     expect(joined).not.toContain('secret-cookie-should-be-redacted');
   });
+
+  it('invites staff with CSPRNG token, enforces role/store check, and refuses password overwrite on ACTIVE users', async () => {
+    const ownerRes = await loginAs('owner@lakshmi.example');
+    const ownerAt = ownerRes.json().accessToken as string;
+
+    // Invalid MANAGER without storeId -> 400
+    const badInvite = await app.inject({
+      method: 'POST',
+      url: '/api/v1/staff/invites',
+      headers: { authorization: `Bearer ${ownerAt}` },
+      payload: {
+        email: `bad-mgr-${crypto.randomBytes(3).toString('hex')}@example.com`,
+        fullName: 'Bad Mgr',
+        role: 'MANAGER',
+        storeId: null,
+      },
+    });
+    expect(badInvite.statusCode).toBe(400);
+
+    // Valid invite for new user
+    const invEmail = `new-cashier-${crypto.randomBytes(3).toString('hex')}@example.com`;
+    const invRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/staff/invites',
+      headers: { authorization: `Bearer ${ownerAt}` },
+      payload: {
+        email: invEmail,
+        fullName: 'Invited Cashier',
+        role: 'CASHIER',
+        storeId: SEED_STORES.mainBazaar,
+      },
+    });
+    expect(invRes.statusCode).toBe(201);
+    const inviteToken = invRes.json().inviteToken as string;
+    expect(inviteToken.length).toBeGreaterThanOrEqual(32);
+
+    // Accept invite activates user
+    const accRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/invitations/accept',
+      payload: { inviteToken, password: 'NewStrongPass123!' },
+    });
+    expect(accRes.statusCode).toBe(200);
+
+    // Replay same invite token -> 404
+    const replayAcc = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/invitations/accept',
+      payload: { inviteToken, password: 'AnotherPass123!' },
+    });
+    expect(replayAcc.statusCode).toBe(404);
+
+    // Invite already-ACTIVE user to another store -> must authenticate & cannot overwrite password
+    const inv2 = await app.inject({
+      method: 'POST',
+      url: '/api/v1/staff/invites',
+      headers: { authorization: `Bearer ${ownerAt}` },
+      payload: {
+        email: invEmail,
+        fullName: 'Invited Cashier',
+        role: 'CASHIER',
+        storeId: SEED_STORES.stationRoad,
+      },
+    });
+    expect(inv2.statusCode).toBe(201);
+    const token2 = inv2.json().inviteToken as string;
+
+    const unauthAccept = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/invitations/accept',
+      payload: { inviteToken: token2, password: 'OverwriteAttempt123!' },
+    });
+    expect(unauthAccept.statusCode).toBe(401);
+
+    const newUserLogin = await loginAs(invEmail, 'NewStrongPass123!');
+    expect(newUserLogin.statusCode).toBe(200);
+    const newUserAt = newUserLogin.json().accessToken as string;
+
+    const overwriteAttempt = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/invitations/accept',
+      headers: { authorization: `Bearer ${newUserAt}` },
+      payload: { inviteToken: token2, password: 'OverwriteAttempt123!' },
+    });
+    expect(overwriteAttempt.statusCode).toBe(403);
+
+    const authAccept = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/invitations/accept',
+      headers: { authorization: `Bearer ${newUserAt}` },
+      payload: { inviteToken: token2 },
+    });
+    expect(authAccept.statusCode).toBe(200);
+
+    // Concurrent refresh race -> exactly 1 succeeds, 1 rejects
+    const rt = extractCookieValue(newUserLogin.headers['set-cookie'], 'kirana_rt');
+    const [r1, r2] = await Promise.all([
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { origin: testEnv.WEB_ORIGIN },
+        cookies: { kirana_rt: rt },
+      }),
+      app.inject({
+        method: 'POST',
+        url: '/api/v1/auth/refresh',
+        headers: { origin: testEnv.WEB_ORIGIN },
+        cookies: { kirana_rt: rt },
+      }),
+    ]);
+    const codes = [r1.statusCode, r2.statusCode].sort((a, b) => a - b);
+    expect(codes).toEqual([200, 401]);
+  });
 });

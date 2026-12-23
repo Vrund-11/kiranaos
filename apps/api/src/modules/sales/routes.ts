@@ -3,6 +3,7 @@ import {
   CreateSaleSchema,
   ERROR_CODES,
   formatScaled4,
+  OUTBOX_EVENT_TYPES,
   parseQuantity4,
   SaleQuerySchema,
   UuidSchema,
@@ -52,27 +53,28 @@ export async function registerSalesRoutes(
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = CreateSaleSchema.parse(request.body);
 
-      await requireStoreAccess(db, request.auth!, body.storeId, ['OWNER', 'MANAGER', 'CASHIER']);
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.storeId, ['OWNER', 'MANAGER', 'CASHIER']);
 
-      const isManagerOrOwner = request.auth!.roleScopes.some(
-        (s) =>
-          (s.role === 'OWNER' || s.role === 'MANAGER') &&
-          (s.storeId === null || s.storeId === body.storeId),
-      );
-
-      if (body.overrideReason && !isManagerOrOwner) {
-        throw new AppError(
-          403,
-          ERROR_CODES.FORBIDDEN,
-          'Only OWNER or MANAGER can apply sale overrides.',
+        const isManagerOrOwner = request.auth!.roleScopes.some(
+          (s) =>
+            (s.role === 'OWNER' || s.role === 'MANAGER') &&
+            (s.storeId === null || s.storeId === body.storeId),
         );
-      }
 
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+        if (body.overrideReason && !isManagerOrOwner) {
+          throw new AppError(
+            403,
+            ERROR_CODES.FORBIDDEN,
+            'Only OWNER or MANAGER can apply sale overrides.',
+          );
+        }
+
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.storeId,
             actorId: request.auth!.userId,
             routeKey: 'POST /api/v1/sales',
             idemKey,
@@ -93,8 +95,8 @@ export async function registerSalesRoutes(
               allowExpiredOverride: Boolean(body.overrideReason && isManagerOrOwner),
               canApplyDiscount: isManagerOrOwner,
             }),
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -151,9 +153,53 @@ export async function registerSalesRoutes(
         .orderBy(desc(sales.createdAt), desc(sales.id))
         .limit(query.limit + 1);
 
-      return reply.status(200).send(
-        buildCursorPage(rows, query.limit, (r) => ({ t: r.createdAt, id: r.id })),
-      );
+      const page = buildCursorPage(rows, query.limit, (r) => ({ t: r.createdAt, id: r.id }));
+      if (page.data.length === 0) {
+        return reply.status(200).send(page);
+      }
+
+      const saleIds = page.data.map((s) => s.id);
+      const itemRows = await db
+        .select({
+          id: saleItems.id,
+          saleId: saleItems.saleId,
+          productId: saleItems.productId,
+          productName: products.name,
+          batchId: saleItems.batchId,
+          inputUnit: saleItems.inputUnit,
+          inputQuantity: saleItems.inputQuantity,
+          quantity: saleItems.quantity,
+          unitPriceMinor: saleItems.unitPriceMinor,
+          discountMinor: saleItems.discountMinor,
+          taxRateBps: saleItems.taxRateBps,
+          taxMinor: saleItems.taxMinor,
+          lineTotalMinor: saleItems.lineTotalMinor,
+        })
+        .from(saleItems)
+        .innerJoin(
+          products,
+          and(
+            eq(products.organisationId, saleItems.organisationId),
+            eq(products.id, saleItems.productId),
+          ),
+        )
+        .where(and(eq(saleItems.organisationId, orgId), inArray(saleItems.saleId, saleIds)));
+
+      const itemsBySale = new Map<string, typeof itemRows>();
+      for (const it of itemRows) {
+        const list = itemsBySale.get(it.saleId) ?? [];
+        list.push(it);
+        itemsBySale.set(it.saleId, list);
+      }
+
+      return reply.status(200).send({
+        data: page.data.map((s) => ({
+          ...s,
+          saleId: s.id,
+          items: itemsBySale.get(s.id) ?? [],
+        })),
+        page: page.page,
+      });
     },
   );
 
@@ -210,6 +256,7 @@ export async function registerSalesRoutes(
 
       return reply.status(200).send({
         ...sale,
+        saleId: sale.id,
         items,
       });
     },
@@ -224,11 +271,25 @@ export async function registerSalesRoutes(
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = VoidSaleSchema.parse(request.body);
 
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        const [sale] = await tx
+          .select()
+          .from(sales)
+          .where(and(eq(sales.organisationId, orgId), eq(sales.id, saleId)))
+          .for('update')
+          .limit(1);
+
+        if (!sale) {
+          throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Sale not found.');
+        }
+
+        await requireStoreAccess(tx, request.auth!, sale.storeId, ['OWNER', 'MANAGER']);
+
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: sale.storeId,
             actorId: request.auth!.userId,
             routeKey: `POST /api/v1/sales/${saleId}/void`,
             idemKey,
@@ -236,19 +297,6 @@ export async function registerSalesRoutes(
             statusCode: 200,
           },
           async () => {
-            const [sale] = await tx
-              .select()
-              .from(sales)
-              .where(and(eq(sales.organisationId, orgId), eq(sales.id, saleId)))
-              .for('update')
-              .limit(1);
-
-            if (!sale) {
-              throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Sale not found.');
-            }
-
-            await requireStoreAccess(db, request.auth!, sale.storeId, ['OWNER', 'MANAGER']);
-
             if (sale.status !== 'COMPLETED') {
               throw new AppError(
                 409,
@@ -386,7 +434,7 @@ export async function registerSalesRoutes(
             await tx.insert(outboxEvents).values({
               organisationId: orgId,
               storeId: sale.storeId,
-              eventType: 'SALE_VOIDED',
+              eventType: OUTBOX_EVENT_TYPES.SALE_VOIDED,
               aggregateType: 'SALE',
               aggregateId: sale.id,
               payloadJson: {
@@ -399,11 +447,12 @@ export async function registerSalesRoutes(
 
             return {
               ...updatedSale!,
+              saleId: updatedSale!.id,
               customerBalanceAfterMinor,
             };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },

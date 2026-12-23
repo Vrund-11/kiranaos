@@ -15,6 +15,13 @@
       "when": 1797958255210,
       "tag": "0001_extensions_triggers",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798005578426,
+      "tag": "0002_security_and_seams",
+      "breakpoints": true
     }
   ]
 }

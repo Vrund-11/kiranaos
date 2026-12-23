@@ -62,6 +62,7 @@ export const idempotencyKeys = pgTable(
     organisationId: uuid('organisation_id')
       .notNull()
       .references(() => organisations.id),
+    storeId: uuid('store_id'),
     actorId: uuid('actor_id')
       .notNull()
       .references(() => users.id),
@@ -74,8 +75,39 @@ export const idempotencyKeys = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [
-    unique('idempotency_keys_org_route_idem_uq').on(t.organisationId, t.routeKey, t.idemKey),
+    foreignKey({
+      columns: [t.organisationId, t.storeId],
+      foreignColumns: [stores.organisationId, stores.id],
+      name: 'idempotency_keys_org_store_fk',
+    }),
+    uniqueIndex('idempotency_keys_scope_uidx').on(
+      t.organisationId,
+      t.actorId,
+      sql`COALESCE(${t.storeId}, '00000000-0000-0000-0000-000000000000'::uuid)`,
+      t.routeKey,
+      t.idemKey,
+    ),
     index('idempotency_keys_expires_idx').on(t.expiresAt),
+  ],
+);
+
+export const deadLetterJobs = pgTable(
+  'dead_letter_jobs',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    queueName: varchar('queue_name', { length: 64 }).notNull(),
+    jobId: varchar('job_id', { length: 128 }).notNull(),
+    organisationId: uuid('organisation_id').references(() => organisations.id),
+    storeId: uuid('store_id'),
+    eventType: varchar('event_type', { length: 64 }),
+    attemptsMade: smallint('attempts_made').notNull().default(0),
+    payloadJson: jsonb('payload_json').notNull().default(sql`'{}'::jsonb`),
+    lastError: text('last_error'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    unique('dead_letter_jobs_queue_job_uq').on(t.queueName, t.jobId),
+    index('dead_letter_jobs_org_created_idx').on(t.organisationId, t.createdAt),
   ],
 );
 

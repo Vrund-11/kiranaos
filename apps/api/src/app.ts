@@ -15,8 +15,8 @@ import { ZodError } from 'zod';
 import { createDbClient, type Database, type DbClient } from './db/client.js';
 import { AppError, formatErrorEnvelope, zodErrorToAppError } from './lib/errors.js';
 import { registerAuthRoutes } from './modules/auth/routes.js';
-import { registerStoreRoutes } from './modules/stores/routes.js';
-import { registerAuthPlugin } from './plugins/auth.js';
+import { registerStaffRoutes, registerStoreRoutes } from './modules/stores/routes.js';
+import { getAllowedOrigins, registerAuthPlugin } from './plugins/auth.js';
 
 export const PINO_REDACT_PATHS = [
   'req.headers.authorization',
@@ -26,10 +26,28 @@ export const PINO_REDACT_PATHS = [
   '*.passwordHash',
   '*.accessToken',
   '*.refreshToken',
+  '*.inviteToken',
+  '*.secret',
+  '*.token',
   '*.email',
   '*.phone',
   '*.address',
   '*.invoiceFileBytes',
+  '*.MINIO_SECRET_KEY',
+  '*.SMTP_PASS',
+  '*.*.password',
+  '*.*.passwordHash',
+  '*.*.secret',
+  '*.*.token',
+  '*.*.inviteToken',
+  '*.*.email',
+  '*.*.phone',
+  '*.*.address',
+  'err.config.headers.authorization',
+  'err.request.headers.authorization',
+  'err.response.headers["set-cookie"]',
+  'err.cause.password',
+  'err.cause.token',
 ];
 
 export interface CoreModuleDeps {
@@ -112,15 +130,18 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", "'unsafe-inline'"],
+        scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
         imgSrc: ["'self'", 'data:'],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        frameAncestors: ["'none'"],
       },
     },
   });
 
   await app.register(cors, {
-    origin: env.WEB_ORIGIN,
+    origin: getAllowedOrigins(env),
     credentials: true,
     methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'],
   });
@@ -134,6 +155,10 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
     },
   });
 
+  if (redis && redis.status === 'wait') {
+    await redis.connect().catch(() => undefined);
+  }
+
   if (env.RATE_LIMIT_ENABLED) {
     await app.register(rateLimit, {
       global: true,
@@ -143,29 +168,31 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
     });
   }
 
-  await app.register(swagger, {
-    openapi: {
-      openapi: '3.1.0',
-      info: {
-        title: 'KiranaOS API',
-        version: '0.1.0',
-        description: 'Reliability-first retail inventory, POS, credit, and offline sync API.',
-      },
-      components: {
-        securitySchemes: {
-          bearerAuth: {
-            type: 'http',
-            scheme: 'bearer',
-            bearerFormat: 'JWT',
+  if (env.NODE_ENV !== 'production') {
+    await app.register(swagger, {
+      openapi: {
+        openapi: '3.1.0',
+        info: {
+          title: 'KiranaOS API',
+          version: '0.1.0',
+          description: 'Reliability-first retail inventory, POS, credit, and offline sync API.',
+        },
+        components: {
+          securitySchemes: {
+            bearerAuth: {
+              type: 'http',
+              scheme: 'bearer',
+              bearerFormat: 'JWT',
+            },
           },
         },
       },
-    },
-  });
+    });
 
-  await app.register(swaggerUi, {
-    routePrefix: '/docs',
-  });
+    await app.register(swaggerUi, {
+      routePrefix: '/docs',
+    });
+  }
 
   registerAuthPlugin(app);
 
@@ -282,6 +309,13 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<{
           await registerStoreRoutes(storeApp, { db: dbClient.db, env });
         },
         { prefix: '/stores' },
+      );
+
+      await v1.register(
+        async (staffApp) => {
+          await registerStaffRoutes(staffApp, { db: dbClient.db, env });
+        },
+        { prefix: '/staff' },
       );
 
       if (options.registerCoreModules) {

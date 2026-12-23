@@ -97,7 +97,7 @@ export class OutboxRelay {
            FOR UPDATE SKIP LOCKED
          )
          UPDATE outbox_events o
-         SET status = 'PENDING',
+         SET status = 'PROCESSING',
              next_attempt_at = now() + make_interval(secs => $2)
          FROM claimed
          WHERE o.id = claimed.id
@@ -165,7 +165,7 @@ export class OutboxRelay {
         const nextAttempts = row.attempts + 1;
         const safeError = redactStringSecrets(
           err instanceof Error ? err.message : String(err),
-        );
+        ).slice(0, 500);
 
         if (nextAttempts >= this.maxAttempts) {
           await this.pool.query(

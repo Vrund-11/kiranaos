@@ -147,7 +147,7 @@ export default function NotificationsPage() {
                     </span>
                   </div>
                   <p className="font-heading text-sm font-bold text-[#F8FAFC]">{n.title}</p>
-                  <p className="text-xs text-[#94A3B8]">{n.message}</p>
+                  <p className="text-xs text-[#94A3B8]">{n.body ?? n.message}</p>
                 </div>
 
                 {!n.readAt && (

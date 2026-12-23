@@ -76,19 +76,37 @@ describe('@kiranaos/config', () => {
     ).toThrow(/WEB_ORIGIN/);
   });
 
-  it('accepts valid production configuration', () => {
+  it('accepts valid production configuration and rejects insecure non-localhost TLS', () => {
     const env = loadEnv({
       NODE_ENV: 'production',
       JWT_ACCESS_SECRET: 'prod_strong_access_32plus_characters_unique_value_1234',
       JWT_REFRESH_PEPPER: 'prod_strong_pepper_32plus_characters_unique_value_1234',
-      DATABASE_URL: 'postgresql://prod:strong_pass@db.internal:5432/kiranaos',
+      DATABASE_URL: 'postgresql://prod:strong_pass@db.internal:5432/kiranaos?sslmode=require',
+      REDIS_URL: 'rediss://:redispass@redis.internal:6379',
+      MINIO_ENDPOINT: 'https://s3.internal:9000',
       MINIO_ACCESS_KEY: 'prodminio',
       MINIO_SECRET_KEY: 'prodminiosecret123',
+      SMTP_HOST: 'smtp.internal',
+      SMTP_PORT: '465',
+      SMTP_SECURE: 'true',
       WEB_ORIGIN: 'https://app.kiranaos.in',
     });
 
     expect(env.NODE_ENV).toBe('production');
     expect(env.WEB_ORIGIN).toBe('https://app.kiranaos.in');
+    expect(env.SMTP_SECURE).toBe(true);
+
+    expect(() =>
+      loadEnv({
+        NODE_ENV: 'production',
+        JWT_ACCESS_SECRET: 'prod_strong_access_32plus_characters_unique_value_1234',
+        JWT_REFRESH_PEPPER: 'prod_strong_pepper_32plus_characters_unique_value_1234',
+        DATABASE_URL: 'postgresql://prod:strong_pass@db.internal:5432/kiranaos',
+        MINIO_ACCESS_KEY: 'prodminio',
+        MINIO_SECRET_KEY: 'prodminiosecret123',
+        WEB_ORIGIN: 'https://app.kiranaos.in',
+      }),
+    ).toThrow(/DATABASE_URL/);
   });
 
   it('loads variables from .env file without clobbering existing process.env', () => {

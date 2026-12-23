@@ -1,11 +1,12 @@
 import { type Env } from '@kiranaos/config';
 import { ERROR_CODES, type Role } from '@kiranaos/contracts';
-import { and, eq, gt, isNull } from 'drizzle-orm';
+import { and, asc, eq, gt, isNull } from 'drizzle-orm';
 import { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { type Database } from '../db/client.js';
-import { memberships, refreshSessions, stores, users } from '../db/schema/index.js';
+import { memberships, organisations, refreshSessions, stores, users } from '../db/schema/index.js';
 import { type RoleScopeClaim, verifyAccessToken } from '../lib/crypto.js';
 import { AppError } from '../lib/errors.js';
+import { type DbTx } from '../lib/idempotency.js';
 
 export interface AuthContext {
   userId: string;
@@ -21,14 +22,41 @@ declare module 'fastify' {
   }
 }
 
+export function getAllowedOrigins(env: Env): string[] {
+  const configured = env.WEB_ORIGIN.split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  if (env.NODE_ENV === 'production') {
+    return configured;
+  }
+
+  const expanded = new Set<string>(configured);
+  for (const origin of configured) {
+    try {
+      const u = new URL(origin);
+      if (u.hostname === 'localhost') {
+        u.hostname = '127.0.0.1';
+        expanded.add(u.toString().replace(/\/+$/, ''));
+      } else if (u.hostname === '127.0.0.1') {
+        u.hostname = 'localhost';
+        expanded.add(u.toString().replace(/\/+$/, ''));
+      }
+    } catch {
+      // Ignore malformed origin string
+    }
+  }
+  return Array.from(expanded);
+}
+
 export function assertCsrfOrigin(request: FastifyRequest, env: Env): void {
   const originHeader = request.headers.origin;
   const requestedWith = request.headers['x-requested-with'];
 
   if (typeof originHeader === 'string' && originHeader.length > 0) {
-    const allowedOrigin = env.WEB_ORIGIN.replace(/\/+$/, '');
+    const allowedOrigins = getAllowedOrigins(env);
     const reqOrigin = originHeader.replace(/\/+$/, '');
-    if (reqOrigin !== allowedOrigin) {
+    if (!allowedOrigins.includes(reqOrigin)) {
       throw new AppError(403, ERROR_CODES.FORBIDDEN, 'CSRF origin check failed.');
     }
     return;
@@ -44,7 +72,7 @@ export function assertCsrfOrigin(request: FastifyRequest, env: Env): void {
 }
 
 export async function requireStoreAccess(
-  db: Database,
+  db: Database | DbTx,
   auth: AuthContext,
   storeId: string,
   allowedRoles: readonly Role[],
@@ -125,9 +153,21 @@ export function createAuthHelpers(db: Database, env: Env) {
         role: memberships.role,
       })
       .from(memberships)
-      .where(and(eq(memberships.userId, sessionRow.userId), eq(memberships.status, 'ACTIVE')));
+      .where(and(eq(memberships.userId, sessionRow.userId), eq(memberships.status, 'ACTIVE')))
+      .orderBy(asc(memberships.createdAt), asc(memberships.id));
 
     const orgId = activeMemberships[0]?.organisationId ?? claims.orgId ?? null;
+    if (orgId) {
+      const [orgRow] = await db
+        .select({ status: organisations.status })
+        .from(organisations)
+        .where(eq(organisations.id, orgId))
+        .limit(1);
+      if (!orgRow || orgRow.status !== 'ACTIVE') {
+        throw new AppError(403, ERROR_CODES.FORBIDDEN, 'Organisation is suspended.');
+      }
+    }
+
     const roleScopes: RoleScopeClaim[] = activeMemberships
       .filter((m) => orgId === null || m.organisationId === orgId)
       .map((m) => ({

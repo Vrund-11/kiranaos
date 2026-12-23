@@ -14,6 +14,7 @@ import {
 } from './lib/format.js';
 import {
   clearLocalReceiptsOnLogout,
+  clearSensitiveSnapshotsOnLogout,
   computePendingDeductionsByProduct,
   enqueueOfflineCommand,
   getSyncMetadata,
@@ -24,7 +25,7 @@ import {
   type KiranaOfflineSchema,
 } from './lib/offline-db.js';
 import { extractConflictAvailableQty } from './lib/sync-engine.js';
-import type { LocalReceiptRecord, OfflineCommandRecord } from './lib/types.js';
+import type { LocalReceiptRecord, OfflineCommandRecord, ProductDto } from './lib/types.js';
 
 function createMockOfflineDb() {
   const stores: Record<string, Map<string, unknown>> = {
@@ -245,9 +246,18 @@ describe('@kiranaos/web offline queue, security invariants & routing', () => {
 
     await clearLocalReceiptsOnLogout(db);
     expect(stores.local_receipts?.size).toBe(0);
+
+    stores.catalog_snapshot?.set('p1', { id: 'p1', name: 'Rice' });
+    stores.stock_snapshot?.set('store-1::p1', { storeId: 'store-1', productId: 'p1' });
+    stores.customers_snapshot?.set('c1', { id: 'c1', name: 'Ramesh' });
+    await clearSensitiveSnapshotsOnLogout(db);
+    expect(stores.catalog_snapshot?.size).toBe(0);
+    expect(stores.stock_snapshot?.size).toBe(0);
+    expect(stores.customers_snapshot?.size).toBe(0);
+    expect(stores.commands?.size).toBe(2);
   });
 
-  it('tracks pending offline deductions and conflict available quantities', async () => {
+  it('tracks pending offline deductions scaled by unitConversions.factorToBase', async () => {
     const { db } = createMockOfflineDb();
     await setSyncMetaValues({ deviceId: 'dev_c1' }, db);
 
@@ -285,6 +295,34 @@ describe('@kiranaos/web offline queue, security invariants & routing', () => {
     const deductions = computePendingDeductionsByProduct(all, 'store-a');
     expect(deductions.get('p1')).toBe(2.5);
     expect(c1.status).toBe('LOCAL_QUEUED');
+
+    const prodMap = new Map<string, ProductDto>([
+      [
+        'p1',
+        {
+          id: 'p1',
+          categoryId: null,
+          name: 'Rice',
+          sku: 'RICE-1',
+          barcode: null,
+          baseUnit: 'kg',
+          allowFractional: true,
+          trackExpiry: false,
+          costPriceMinor: 5000,
+          sellingPriceMinor: 6000,
+          taxRateBps: 500,
+          reorderLevel: '5',
+          active: true,
+          unitConversions: [{ id: 'uc1', unitCode: 'g', factorToBase: '0.001000' }],
+        },
+      ],
+    ]);
+    const scaledCmd: OfflineCommandRecord = {
+      ...c1,
+      payload: { items: [{ productId: 'p1', inputUnit: 'g', inputQuantity: '500' }] },
+    };
+    const scaledDeductions = computePendingDeductionsByProduct([scaledCmd], 'store-a', prodMap);
+    expect(scaledDeductions.get('p1')).toBe(0.5);
 
     expect(
       extractConflictAvailableQty({

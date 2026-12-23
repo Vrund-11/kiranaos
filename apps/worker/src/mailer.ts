@@ -16,14 +16,25 @@ export interface SmtpMailerConfig {
   host: string;
   port: number;
   from: string;
+  secure?: boolean;
+  user?: string;
+  pass?: string;
+  nodeEnv?: string;
 }
 
 export function createMailpitMailer(config: SmtpMailerConfig): Mailer {
+  const isProd = config.nodeEnv === 'production';
+  const secure = config.secure ?? config.port === 465;
   const transporter: Transporter = nodemailer.createTransport({
     host: config.host,
     port: config.port,
-    secure: false,
-    ignoreTLS: true,
+    secure,
+    ...(isProd
+      ? { requireTLS: !secure, tls: { rejectUnauthorized: true } }
+      : { ignoreTLS: !secure }),
+    ...(config.user && config.pass
+      ? { auth: { user: config.user, pass: config.pass } }
+      : {}),
   });
 
   return {

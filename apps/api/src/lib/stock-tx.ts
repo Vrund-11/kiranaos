@@ -6,6 +6,7 @@ import {
   ERROR_CODES,
   formatScaled4,
   type LineAmountsResult,
+  OUTBOX_EVENT_TYPES,
   type PaymentMethod,
   type PaymentStatus,
   parseQuantity4,
@@ -353,7 +354,6 @@ export async function lockStockAndBatches(
            expires_at, received_at, source_receipt_item_id, created_at, updated_at
     FROM product_batches
     WHERE organisation_id = ${organisationId}::uuid
-      AND quantity > 0
       AND (store_id, product_id) IN (${tupleSql})
     ORDER BY store_id ASC, product_id ASC, expires_at ASC NULLS LAST, received_at ASC, id ASC
     FOR UPDATE
@@ -751,7 +751,10 @@ export async function executeSaleInTx(
 
     if (creditMinor > 0n) {
       const nextBalance = BigInt(customerRow.currentBalanceMinor) + creditMinor;
-      if (nextBalance > BigInt(customerRow.creditLimitMinor) && !params.overrideReason) {
+      if (
+        nextBalance > BigInt(customerRow.creditLimitMinor) &&
+        !(params.overrideBy && params.overrideReason)
+      ) {
         throw new CreditLimitConflictError({
           customerId: customerRow.id,
           creditRequestedMinor: Number(creditMinor),
@@ -950,7 +953,7 @@ export async function executeSaleInTx(
   await tx.insert(outboxEvents).values({
     organisationId: params.organisationId,
     storeId: store.id,
-    eventType: 'SALE_COMPLETED',
+    eventType: OUTBOX_EVENT_TYPES.SALE_COMPLETED,
     aggregateType: 'SALE',
     aggregateId: saleRow.id,
     payloadJson: {
@@ -1083,7 +1086,7 @@ export async function executeCreditPaymentInTx(
   await tx.insert(outboxEvents).values({
     organisationId: params.organisationId,
     storeId: store.id,
-    eventType: 'CREDIT_REPAYMENT_RECORDED',
+    eventType: OUTBOX_EVENT_TYPES.CREDIT_REPAYMENT_RECORDED,
     aggregateType: 'CUSTOMER',
     aggregateId: customer.id,
     payloadJson: {
@@ -1480,7 +1483,7 @@ export async function executeStockAdjustmentInTx(
   await tx.insert(outboxEvents).values({
     organisationId: params.organisationId,
     storeId: store.id,
-    eventType: 'STOCK_ADJUSTED',
+    eventType: OUTBOX_EVENT_TYPES.STOCK_ADJUSTED,
     aggregateType: 'STOCK_ADJUSTMENT',
     aggregateId: adjustment!.id,
     payloadJson: {
@@ -1492,6 +1495,7 @@ export async function executeStockAdjustmentInTx(
   });
 
   return {
+    id: adjustment!.id,
     adjustmentId: adjustment!.id,
     storeId: store.id,
     reasonCode: adjustment!.reasonCode,
