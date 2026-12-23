@@ -110,26 +110,26 @@ export function AppShell({ children }: { children: ReactNode }) {
       </a>
 
       <header className="sticky top-0 z-30 border-b border-[#334155] bg-[#0F172A] no-print">
-        <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-3 px-4 py-2.5">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto flex max-w-[1600px] items-center justify-between gap-2 px-2.5 py-2.5 sm:gap-3 sm:px-4">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
               aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
               aria-expanded={mobileMenuOpen}
-              className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B] text-[#F8FAFC] lg:hidden"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B] text-[#F8FAFC] lg:hidden"
             >
               {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
             </button>
 
-            <Link to="/pos" className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#EF4444] text-black">
+            <Link to="/pos" className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#EF4444] text-black">
                 <Store className="h-5 w-5" />
               </div>
-              <div>
-                <span className="font-heading text-base font-bold tracking-tight">KiranaOS</span>
+              <div className="min-w-0">
+                <span className="font-heading text-sm font-bold tracking-tight sm:text-base">KiranaOS</span>
                 {organisation && (
-                  <p className="text-[11px] leading-none text-[#94A3B8]">{organisation.name}</p>
+                  <p className="hidden truncate text-[11px] leading-none text-[#94A3B8] sm:block">{organisation.name}</p>
                 )}
               </div>
             </Link>
@@ -155,7 +155,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             )}
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
             <SyncStatusControls />
 
             <Link
@@ -175,7 +175,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               type="button"
               onClick={() => void handleLogout()}
               aria-label="Sign out"
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155]"
+              className="inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155] md:px-3"
             >
               <LogOut className="h-4 w-4" />
               <span className="hidden md:inline">Sign out</span>

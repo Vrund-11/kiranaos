@@ -57,15 +57,15 @@ export function SyncStatusControls() {
   }
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex items-center gap-1.5 sm:gap-2">
       <button
         type="button"
         onClick={() => openDrawer(targetTab)}
         aria-label={`Sync status: ${label}`}
-        className={`inline-flex min-h-11 items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors tabular-nums ${badgeStyle}`}
+        className={`inline-flex min-h-11 items-center gap-1.5 sm:gap-2 rounded-lg border px-2.5 sm:px-3 py-2 text-xs font-semibold transition-colors tabular-nums ${badgeStyle}`}
       >
         <Icon className={`h-4 w-4 shrink-0 ${isSyncing ? 'animate-spin' : ''}`} />
-        <span>{label}</span>
+        <span className="hidden sm:inline">{label}</span>
       </button>
 
       <button
@@ -73,7 +73,7 @@ export function SyncStatusControls() {
         onClick={() => void syncNow()}
         disabled={!isOnline || isSyncing}
         aria-label="Sync now"
-        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-2 text-xs font-semibold text-[#F8FAFC] transition-colors hover:bg-[#334155] disabled:opacity-50"
+        className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 sm:px-3 py-2 text-xs font-semibold text-[#F8FAFC] transition-colors hover:bg-[#334155] disabled:opacity-50"
       >
         <RefreshCw className={`h-4 w-4 ${isSyncing ? 'animate-spin' : ''}`} />
         <span className="hidden sm:inline">Sync now</span>
