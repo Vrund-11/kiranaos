@@ -8,7 +8,7 @@ import {
   RegisterRequestSchema,
   type Role,
 } from '@kiranaos/contracts';
-import { and, eq } from 'drizzle-orm';
+import { and, asc, eq, isNull } from 'drizzle-orm';
 import { type FastifyInstance, type FastifyReply } from 'fastify';
 import { type Database } from '../../db/client.js';
 import {
@@ -21,6 +21,7 @@ import {
 } from '../../db/schema/index.js';
 import {
   generateOpaqueToken,
+  hashInviteToken,
   hashIpAddress,
   hashPassword,
   hashRefreshToken,
@@ -28,6 +29,7 @@ import {
   verifyPassword,
 } from '../../lib/crypto.js';
 import { AppError } from '../../lib/errors.js';
+import { type DbTx } from '../../lib/idempotency.js';
 import {
   assertCsrfOrigin,
   createAuthHelpers,
@@ -35,6 +37,7 @@ import {
 } from '../../plugins/auth.js';
 
 export const REFRESH_COOKIE_NAME = 'kirana_rt';
+const DUMMY_PASSWORD_HASH_PROMISE = hashPassword('KiranaDummyTimingCheck!2026');
 
 function setRefreshCookie(reply: FastifyReply, token: string, env: Env): void {
   reply.setCookie(REFRESH_COOKIE_NAME, token, {
@@ -64,7 +67,7 @@ function toSlug(input: string): string {
     .slice(0, 80);
 }
 
-async function loadUserAuthPayload(db: Database, userId: string) {
+async function loadUserAuthPayload(db: Database | DbTx, userId: string) {
   const [user] = await db
     .select({
       id: users.id,
@@ -89,7 +92,8 @@ async function loadUserAuthPayload(db: Database, userId: string) {
       status: memberships.status,
     })
     .from(memberships)
-    .where(and(eq(memberships.userId, userId), eq(memberships.status, 'ACTIVE')));
+    .where(and(eq(memberships.userId, userId), eq(memberships.status, 'ACTIVE')))
+    .orderBy(asc(memberships.createdAt), asc(memberships.id));
 
   const orgId = userMemberships[0]?.organisationId ?? null;
   let organisation: {
@@ -136,7 +140,17 @@ export async function registerAuthRoutes(
   const { db, env } = deps;
   const { authenticate } = createAuthHelpers(db, env);
 
-  app.post('/register', async (request, reply) => {
+  app.post(
+    '/register',
+    {
+      config: {
+        rateLimit: {
+          max: 5,
+          timeWindow: '1 minute',
+        },
+      },
+    },
+    async (request, reply) => {
     const body = RegisterRequestSchema.parse(request.body);
     const slug = body.organisationSlug ?? toSlug(body.organisationName);
     if (slug.length < 2) {
@@ -294,12 +308,14 @@ export async function registerAuthRoutes(
         .where(eq(users.email, body.email))
         .limit(1);
 
-      if (!userRow || userRow.status !== 'ACTIVE') {
+      if (!userRow) {
+        const dummyHash = await DUMMY_PASSWORD_HASH_PROMISE;
+        await verifyPassword(dummyHash, body.password);
         throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'Invalid email or password.');
       }
 
       const validPassword = await verifyPassword(userRow.passwordHash, body.password);
-      if (!validPassword) {
+      if (!validPassword || userRow.status !== 'ACTIVE') {
         throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'Invalid email or password.');
       }
 
@@ -368,51 +384,51 @@ export async function registerAuthRoutes(
     }
 
     const tokenHash = hashRefreshToken(env.JWT_REFRESH_PEPPER, rawToken);
-    const [session] = await db
-      .select()
-      .from(refreshSessions)
-      .where(eq(refreshSessions.tokenHash, tokenHash))
-      .limit(1);
-
-    if (!session) {
-      clearRefreshCookie(reply, env);
-      throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'Invalid refresh session.');
-    }
-
-    if (session.revokedAt !== null) {
-      await db
-        .update(refreshSessions)
-        .set({ revokedAt: new Date() })
-        .where(eq(refreshSessions.familyId, session.familyId));
-      request.log.warn(
-        { event: 'auth.refresh_reuse_detected', familyId: session.familyId, userId: session.userId },
-        'Refresh token reuse detected; revoked token family',
-      );
-      clearRefreshCookie(reply, env);
-      throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'Refresh token reuse detected.');
-    }
-
-    if (session.expiresAt <= new Date()) {
-      await db
-        .update(refreshSessions)
-        .set({ revokedAt: new Date() })
-        .where(eq(refreshSessions.id, session.id));
-      clearRefreshCookie(reply, env);
-      throw new AppError(401, ERROR_CODES.TOKEN_EXPIRED, 'Refresh session expired.');
-    }
-
-    const authData = await loadUserAuthPayload(db, session.userId);
-    if (!authData || authData.user.status !== 'ACTIVE') {
-      clearRefreshCookie(reply, env);
-      throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'User account is inactive.');
-    }
-
     const nextRawToken = generateOpaqueToken();
     const nextTokenHash = hashRefreshToken(env.JWT_REFRESH_PEPPER, nextRawToken);
     const nextSessionId = crypto.randomUUID();
     const expiresAt = new Date(Date.now() + env.REFRESH_TOKEN_TTL_DAYS * 86_400_000);
 
-    await db.transaction(async (tx) => {
+    const txResult = await db.transaction(async (tx) => {
+      const [session] = await tx
+        .select()
+        .from(refreshSessions)
+        .where(eq(refreshSessions.tokenHash, tokenHash))
+        .for('update')
+        .limit(1);
+
+      if (!session) {
+        return { status: 'INVALID' as const };
+      }
+
+      if (session.revokedAt !== null) {
+        await tx
+          .update(refreshSessions)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(refreshSessions.familyId, session.familyId), isNull(refreshSessions.revokedAt)));
+        return {
+          status: 'REUSE' as const,
+          familyId: session.familyId,
+          userId: session.userId,
+        };
+      }
+
+      if (session.expiresAt <= new Date()) {
+        await tx
+          .update(refreshSessions)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(refreshSessions.id, session.id), isNull(refreshSessions.revokedAt)));
+        return { status: 'EXPIRED' as const };
+      }
+
+      const authData = await loadUserAuthPayload(tx, session.userId);
+      if (!authData || authData.user.status !== 'ACTIVE') {
+        return { status: 'INACTIVE' as const };
+      }
+      if (authData.organisation && authData.organisation.status !== 'ACTIVE') {
+        return { status: 'ORG_SUSPENDED' as const };
+      }
+
       await tx.insert(refreshSessions).values({
         id: nextSessionId,
         userId: session.userId,
@@ -424,12 +440,49 @@ export async function registerAuthRoutes(
         expiresAt,
       });
 
-      await tx
+      const [revokedRow] = await tx
         .update(refreshSessions)
         .set({ revokedAt: new Date(), replacedById: nextSessionId })
-        .where(eq(refreshSessions.id, session.id));
+        .where(and(eq(refreshSessions.id, session.id), isNull(refreshSessions.revokedAt)))
+        .returning({ id: refreshSessions.id });
+
+      if (!revokedRow) {
+        return {
+          status: 'REUSE' as const,
+          familyId: session.familyId,
+          userId: session.userId,
+        };
+      }
+
+      return { status: 'OK' as const, authData };
     });
 
+    if (txResult.status === 'INVALID') {
+      clearRefreshCookie(reply, env);
+      throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'Invalid refresh session.');
+    }
+    if (txResult.status === 'REUSE') {
+      request.log.warn(
+        { event: 'auth.refresh_reuse_detected', familyId: txResult.familyId, userId: txResult.userId },
+        'Refresh token reuse detected; revoked token family',
+      );
+      clearRefreshCookie(reply, env);
+      throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'Refresh token reuse detected.');
+    }
+    if (txResult.status === 'EXPIRED') {
+      clearRefreshCookie(reply, env);
+      throw new AppError(401, ERROR_CODES.TOKEN_EXPIRED, 'Refresh session expired.');
+    }
+    if (txResult.status === 'INACTIVE') {
+      clearRefreshCookie(reply, env);
+      throw new AppError(401, ERROR_CODES.UNAUTHENTICATED, 'User account is inactive.');
+    }
+    if (txResult.status === 'ORG_SUSPENDED') {
+      clearRefreshCookie(reply, env);
+      throw new AppError(403, ERROR_CODES.FORBIDDEN, 'Organisation is suspended.');
+    }
+
+    const { authData } = txResult;
     const accessToken = signAccessToken(
       {
         sub: authData.user.id,
@@ -538,35 +591,99 @@ export async function registerAuthRoutes(
     return reply.status(201).send(created);
   });
 
-  app.post('/invitations/accept', async (request, reply) => {
-    const body = AcceptInvitationRequestSchema.parse(request.body);
-    const [membership] = await db
-      .select()
-      .from(memberships)
-      .where(and(eq(memberships.id, body.membershipId), eq(memberships.status, 'INVITED')))
-      .limit(1);
+  app.post(
+    '/invitations/accept',
+    {
+      config: {
+        rateLimit: {
+          max: 5,
+          timeWindow: '1 minute',
+        },
+      },
+    },
+    async (request, reply) => {
+      const body = AcceptInvitationRequestSchema.parse(request.body);
+      const tokenHash = hashInviteToken(env.JWT_REFRESH_PEPPER, body.inviteToken);
 
-    if (!membership) {
-      throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Invitation not found or already accepted.');
-    }
+      const authHeader = request.headers.authorization;
+      if (authHeader?.startsWith('Bearer ')) {
+        await authenticate(request, reply);
+      }
 
-    const passwordHash = await hashPassword(body.password);
-    await db.transaction(async (tx) => {
-      await tx
-        .update(users)
-        .set({
-          passwordHash,
-          status: 'ACTIVE',
-          ...(body.fullName ? { fullName: body.fullName } : {}),
-        })
-        .where(eq(users.id, membership.userId));
+      const acceptedId = await db.transaction(async (tx) => {
+        const [membership] = await tx
+          .select()
+          .from(memberships)
+          .where(and(eq(memberships.inviteTokenHash, tokenHash), eq(memberships.status, 'INVITED')))
+          .for('update')
+          .limit(1);
 
-      await tx
-        .update(memberships)
-        .set({ status: 'ACTIVE' })
-        .where(eq(memberships.id, membership.id));
-    });
+        if (
+          !membership ||
+          !membership.inviteExpiresAt ||
+          membership.inviteExpiresAt <= new Date()
+        ) {
+          throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Invitation not found or expired.');
+        }
 
-    return reply.status(200).send({ ok: true, membershipId: membership.id });
-  });
+        const [user] = await tx
+          .select()
+          .from(users)
+          .where(eq(users.id, membership.userId))
+          .for('update')
+          .limit(1);
+
+        if (!user || user.status === 'SUSPENDED') {
+          throw new AppError(403, ERROR_CODES.FORBIDDEN, 'User account is suspended.');
+        }
+
+        if (user.status === 'ACTIVE') {
+          if (!request.auth || request.auth.userId !== user.id) {
+            throw new AppError(
+              401,
+              ERROR_CODES.UNAUTHENTICATED,
+              'Active users must authenticate to accept an invitation.',
+            );
+          }
+          if (body.password !== undefined) {
+            throw new AppError(
+              403,
+              ERROR_CODES.FORBIDDEN,
+              'Cannot overwrite password for an already-active user.',
+            );
+          }
+        } else {
+          if (!body.password) {
+            throw new AppError(
+              400,
+              ERROR_CODES.VALIDATION_ERROR,
+              'Password is required to activate invited account.',
+            );
+          }
+          const passwordHash = await hashPassword(body.password);
+          await tx
+            .update(users)
+            .set({
+              passwordHash,
+              status: 'ACTIVE',
+              ...(body.fullName ? { fullName: body.fullName } : {}),
+            })
+            .where(eq(users.id, user.id));
+        }
+
+        await tx
+          .update(memberships)
+          .set({
+            status: 'ACTIVE',
+            inviteTokenHash: null,
+            inviteExpiresAt: null,
+          })
+          .where(eq(memberships.id, membership.id));
+
+        return membership.id;
+      });
+
+      return reply.status(200).send({ ok: true, membershipId: acceptedId });
+    },
+  );
 }

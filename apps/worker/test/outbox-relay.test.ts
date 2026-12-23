@@ -1,3 +1,4 @@
+import { OUTBOX_EVENT_TYPES } from '@kiranaos/contracts';
 import pino from 'pino';
 import { describe, expect, it, vi } from 'vitest';
 import type { PoolClientLike, PoolLike, QueryResult, QueryResultRow } from '../src/db.js';
@@ -33,6 +34,32 @@ describe('outbox routing & relay', () => {
     expect(resolveTargetQueues('export.requested')).toEqual(['exports']);
     expect(resolveTargetQueues('cleanup.requested')).toEqual(['cleanup']);
     expect(resolveTargetQueues('audit.ping')).toEqual([]);
+
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.SALE_COMPLETED)).toEqual([
+      'inventory-alerts',
+      'reports',
+    ]);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.SALE_VOIDED)).toEqual([
+      'inventory-alerts',
+      'reports',
+    ]);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.CREDIT_REPAYMENT_RECORDED)).toEqual(['reports']);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.STOCK_ADJUSTED)).toEqual(['inventory-alerts']);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.RECONCILIATION_REPAIRED)).toEqual([
+      'inventory-alerts',
+    ]);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.TRANSFER_DISPATCHED)).toEqual([
+      'inventory-alerts',
+    ]);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.TRANSFER_RECEIVED)).toEqual([
+      'inventory-alerts',
+    ]);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.PURCHASE_RECEIVED)).toEqual(['inventory-alerts']);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.INVOICE_OCR_REQUESTED)).toEqual([
+      'invoice-processing',
+    ]);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.REPORT_EXPORT_REQUESTED)).toEqual(['exports']);
+    expect(resolveTargetQueues(OUTBOX_EVENT_TYPES.SYNC_CONFLICT_RESOLVED)).toEqual(['sync']);
   });
 
   it('claims pending rows with FOR UPDATE SKIP LOCKED and 60s stale lock lease', async () => {
@@ -68,6 +95,7 @@ describe('outbox routing & relay', () => {
     expect(claimed).toHaveLength(1);
     const claimQuery = queries.find((q) => q.sql.includes('FOR UPDATE SKIP LOCKED'));
     expect(claimQuery).toBeDefined();
+    expect(claimQuery?.sql).toContain("SET status = 'PROCESSING'");
     expect(claimQuery?.values).toEqual([50, 60]);
   });
 

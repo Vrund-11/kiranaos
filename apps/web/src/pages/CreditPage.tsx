@@ -425,7 +425,9 @@ export default function CreditPage() {
                     </thead>
                     <tbody className="divide-y divide-[#1E293B]">
                       {ledger.map((entry) => {
-                        const isDebit = entry.entryType === 'SALE_DEBIT';
+                        const entryType = entry.entryType ?? entry.type ?? 'MANUAL_ADJUSTMENT';
+                        const note = entry.referenceNote ?? entry.notes ?? '—';
+                        const isDebit = entry.amountMinor > 0;
                         return (
                           <tr key={entry.id}>
                             <td className="px-4 py-3 text-[#94A3B8]">
@@ -439,11 +441,11 @@ export default function CreditPage() {
                                     : 'bg-emerald-950/60 text-emerald-300'
                                 }`}
                               >
-                                {entry.entryType}
+                                {entryType}
                               </span>
                             </td>
                             <td className="px-4 py-3 text-[#94A3B8]">
-                              {entry.referenceNote ?? '—'}
+                              {note}
                             </td>
                             <td
                               className={`px-4 py-3 text-right font-semibold ${
@@ -451,7 +453,7 @@ export default function CreditPage() {
                               }`}
                             >
                               {isDebit ? '+' : '-'}
-                              {formatINR(entry.amountMinor)}
+                              {formatINR(Math.abs(entry.amountMinor))}
                             </td>
                             <td className="px-4 py-3 text-right font-bold text-[#F8FAFC]">
                               {formatINR(entry.balanceAfterMinor)}

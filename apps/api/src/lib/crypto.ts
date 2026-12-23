@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { hash, verify } from '@node-rs/argon2';
-import { type Role } from '@kiranaos/contracts';
+import { ROLE_ENUM, type Role } from '@kiranaos/contracts';
 
 const ARGON2ID_OPTIONS = {
   algorithm: 2 as const, // Argon2id
@@ -27,6 +27,10 @@ export function generateOpaqueToken(): string {
 
 export function hashRefreshToken(pepper: string, token: string): string {
   return crypto.createHmac('sha256', pepper).update(token).digest('hex');
+}
+
+export function hashInviteToken(pepper: string, token: string): string {
+  return crypto.createHmac('sha256', `${pepper}:invite`).update(token).digest('hex');
 }
 
 export function hashIpAddress(pepper: string, ip: string | undefined): string | null {
@@ -94,15 +98,42 @@ export function verifyAccessToken(token: string, secret: string): VerifyAccessTo
   }
 
   try {
+    const header = JSON.parse(
+      Buffer.from(headerB64, 'base64url').toString('utf8'),
+    ) as { alg?: unknown; typ?: unknown };
+    if (header.alg !== 'HS256' || header.typ !== 'JWT') {
+      return { ok: false, reason: 'INVALID' };
+    }
+
     const claims = JSON.parse(
       Buffer.from(payloadB64, 'base64url').toString('utf8'),
     ) as AccessTokenClaims;
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (typeof claims.exp !== 'number' || claims.exp <= nowSec) {
-      return { ok: false, reason: 'EXPIRED' };
-    }
-    if (typeof claims.sub !== 'string' || typeof claims.sid !== 'string') {
+    if (
+      typeof claims.sub !== 'string' ||
+      claims.sub.length === 0 ||
+      typeof claims.sid !== 'string' ||
+      claims.sid.length === 0 ||
+      (claims.orgId !== null && typeof claims.orgId !== 'string') ||
+      typeof claims.isPlatformAdmin !== 'boolean' ||
+      typeof claims.iat !== 'number' ||
+      !Number.isFinite(claims.iat) ||
+      typeof claims.exp !== 'number' ||
+      !Number.isFinite(claims.exp) ||
+      !Array.isArray(claims.roleScopes) ||
+      claims.roleScopes.some(
+        (s) =>
+          !s ||
+          typeof s !== 'object' ||
+          !ROLE_ENUM.includes(s.role) ||
+          (s.storeId !== null && typeof s.storeId !== 'string'),
+      )
+    ) {
       return { ok: false, reason: 'INVALID' };
+    }
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (claims.exp <= nowSec) {
+      return { ok: false, reason: 'EXPIRED' };
     }
     return { ok: true, claims };
   } catch {

@@ -14,6 +14,7 @@ import { useAuth } from './auth.js';
 import {
   deleteOfflineCommand,
   enqueueOfflineCommand,
+  getCatalogSnapshot,
   getSyncMetadata,
   listOfflineCommands,
   listQueuedCommands,
@@ -25,7 +26,7 @@ import {
   upsertCustomersSnapshot,
   upsertStockSnapshot,
 } from './offline-db.js';
-import type { OfflineCommandRecord, SyncConflictInfo } from './types.js';
+import type { OfflineCommandRecord, SyncConflictInfo, UnitConversionDto } from './types.js';
 
 export type DrawerTab = 'conflicts' | 'queue';
 
@@ -76,6 +77,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const [commands, setCommands] = useState<OfflineCommandRecord[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [lastSyncMessage, setLastSyncMessage] = useState<string | null>(null);
+  const [serverConflicts, setServerConflicts] = useState<OfflineCommandRecord[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('conflicts');
 
@@ -92,33 +94,97 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const refreshServerConflicts = useCallback(async () => {
+    if (!isAuthenticated || !activeStoreId || !isOnline) {
+      setServerConflicts([]);
+      return;
+    }
+    try {
+      const res = await api.listSyncConflicts(activeStoreId);
+      const rows = res.data ?? [];
+      setServerConflicts(
+        rows.map((r) => ({
+          commandId: r.commandId,
+          deviceId: r.deviceId,
+          deviceSeq: r.deviceSeq,
+          storeId: r.storeId,
+          type: r.commandType as OfflineCommandRecord['type'],
+          payload: r.payloadJson,
+          clientCreatedAt: r.receivedAt,
+          status: 'CONFLICT',
+          attempts: 1,
+          lastError: r.conflictJson?.message ?? null,
+          conflict: r.conflictJson,
+          serverResult: null,
+        })),
+      );
+    } catch {
+      // Ignore if unauthorized or offline
+    }
+  }, [isAuthenticated, activeStoreId, isOnline]);
+
   useEffect(() => {
     void refreshCommands();
-  }, [refreshCommands]);
+    void refreshServerConflicts();
+  }, [refreshCommands, refreshServerConflicts]);
 
   const pullChanges = useCallback(async () => {
     if (!isAuthenticated || !activeStoreId || !isOnline) return;
     try {
       const meta = await getSyncMetadata();
-      const delta = await api.pullSyncChanges(activeStoreId, meta.lastSyncCursor);
-      if (delta.products?.length) {
-        await upsertCatalogSnapshot(delta.products);
+      let cursor = meta.lastSyncCursor;
+      let latestCursor = cursor;
+
+      for (let pageIdx = 0; pageIdx < 10; pageIdx++) {
+        const delta = await api.pullSyncChanges(activeStoreId, cursor);
+        const convByProduct = new Map<string, UnitConversionDto[]>();
+        for (const uc of delta.unitConversions ?? []) {
+          const list = convByProduct.get(uc.productId) ?? [];
+          list.push(uc);
+          convByProduct.set(uc.productId, list);
+        }
+
+        if (delta.products?.length) {
+          const enriched = delta.products.map((p) => {
+            const convs = convByProduct.get(p.id);
+            return convs ? { ...p, unitConversions: convs } : p;
+          });
+          await upsertCatalogSnapshot(enriched);
+        } else if (convByProduct.size > 0) {
+          const existingProds = await getCatalogSnapshot();
+          const toUpdate = existingProds
+            .filter((p) => convByProduct.has(p.id))
+            .map((p) => ({ ...p, unitConversions: convByProduct.get(p.id) }));
+          if (toUpdate.length > 0) {
+            await upsertCatalogSnapshot(toUpdate);
+          }
+        }
+
+        if (delta.stockBalances?.length) {
+          await upsertStockSnapshot(delta.stockBalances);
+        }
+        if (delta.customers?.length) {
+          await upsertCustomersSnapshot(delta.customers);
+        }
+
+        if (delta.page?.nextCursor) {
+          latestCursor = delta.page.nextCursor;
+          cursor = delta.page.nextCursor;
+        }
+        if (!delta.page?.hasMore || !delta.page.nextCursor) {
+          break;
+        }
       }
-      if (delta.stockBalances?.length) {
-        await upsertStockSnapshot(delta.stockBalances);
-      }
-      if (delta.customers?.length) {
-        await upsertCustomersSnapshot(delta.customers);
-      }
+
       const nowIso = new Date().toISOString();
       await setSyncMetaValues({
         storeId: activeStoreId,
-        lastSyncCursor: delta.nextCursor ?? meta.lastSyncCursor,
+        lastSyncCursor: latestCursor,
         lastSyncedAt: nowIso,
       });
       setLastSyncedAt(nowIso);
     } catch {
-      // Non-fatal: sync/changes may be unavailable offline or before M3 API deploy
+      // Non-fatal: sync/changes may be unavailable offline
     }
   }, [isAuthenticated, activeStoreId, isOnline]);
 
@@ -198,7 +264,22 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       let rejectedCount = 0;
 
       for (const outcome of res.results) {
-        if (outcome.status === 'APPLIED' || outcome.status === 'DUPLICATE') {
+        if (outcome.status === 'CONFLICT' || (outcome.status === 'DUPLICATE' && outcome.conflict)) {
+          conflictCount += 1;
+          if (outcome.conflict) {
+            await markCommandConflict(outcome.commandId, outcome.conflict);
+          }
+          await updateLocalReceiptSync(outcome.commandId, { syncState: 'CONFLICT' });
+        } else if (
+          outcome.status === 'REJECTED' ||
+          (outcome.status === 'DUPLICATE' && outcome.error)
+        ) {
+          rejectedCount += 1;
+          await updateOfflineCommand(outcome.commandId, {
+            status: 'REJECTED',
+            lastError: outcome.error?.message ?? 'Rejected by server.',
+          });
+        } else if (outcome.status === 'APPLIED' || outcome.status === 'DUPLICATE') {
           appliedCount += 1;
           await updateOfflineCommand(outcome.commandId, {
             status: outcome.status,
@@ -214,26 +295,16 @@ export function SyncProvider({ children }: { children: ReactNode }) {
             receiptNumber: receiptNo,
             syncState: 'SYNCED',
           });
-        } else if (outcome.status === 'CONFLICT' && outcome.conflict) {
-          conflictCount += 1;
-          await markCommandConflict(outcome.commandId, outcome.conflict);
-          await updateLocalReceiptSync(outcome.commandId, { syncState: 'CONFLICT' });
-        } else if (outcome.status === 'REJECTED') {
-          rejectedCount += 1;
-          await updateOfflineCommand(outcome.commandId, {
-            status: 'REJECTED',
-            lastError: outcome.error?.message ?? 'Rejected by server.',
-          });
         }
       }
 
       const nowIso = new Date().toISOString();
       await setSyncMetaValues({
-        lastSyncCursor: res.syncCursor ?? meta.lastSyncCursor,
         lastSyncedAt: nowIso,
       });
       setLastSyncedAt(nowIso);
       await pullChanges();
+      await refreshServerConflicts();
 
       if (conflictCount > 0) {
         setLastSyncMessage(`${conflictCount} sync conflict(s) require manual review.`);
@@ -328,22 +399,24 @@ export function SyncProvider({ children }: { children: ReactNode }) {
         reason: options?.reason,
         adjustedItems: options?.adjustedItems,
       });
+      const resolvedResult = res.result ?? res.resultJson ?? null;
       await updateOfflineCommand(commandId, {
         status: 'RESOLVED',
         conflict: null,
         lastError: null,
-        serverResult: res.result ?? null,
+        serverResult: resolvedResult,
       });
       const receiptNo =
-        typeof res.result?.receiptNumber === 'string' ? res.result.receiptNumber : null;
+        typeof resolvedResult?.receiptNumber === 'string' ? resolvedResult.receiptNumber : null;
       await updateLocalReceiptSync(commandId, {
         receiptNumber: receiptNo,
         syncState: action === 'VOID' ? 'VOIDED' : 'SYNCED',
       });
       await refreshCommands();
+      await refreshServerConflicts();
       await pullChanges();
     },
-    [refreshCommands, pullChanges],
+    [refreshCommands, refreshServerConflicts, pullChanges],
   );
 
   const retryCommand = useCallback(
@@ -374,10 +447,17 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     () => commands.filter((c) => c.status === 'LOCAL_QUEUED' || c.status === 'IN_FLIGHT'),
     [commands],
   );
-  const conflictCommands = useMemo(
-    () => commands.filter((c) => c.status === 'CONFLICT'),
-    [commands],
-  );
+  const conflictCommands = useMemo(() => {
+    const localConflicts = commands.filter((c) => c.status === 'CONFLICT');
+    const seen = new Set(localConflicts.map((c) => c.commandId));
+    const merged = [...localConflicts];
+    for (const sc of serverConflicts) {
+      if (!seen.has(sc.commandId)) {
+        merged.push(sc);
+      }
+    }
+    return merged;
+  }, [commands, serverConflicts]);
   const rejectedCommands = useMemo(
     () => commands.filter((c) => c.status === 'REJECTED'),
     [commands],
@@ -391,8 +471,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     } else {
       setDrawerTab('queue');
     }
+    void refreshServerConflicts();
     setDrawerOpen(true);
-  }, [conflictCommands.length]);
+  }, [conflictCommands.length, refreshServerConflicts]);
 
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
 

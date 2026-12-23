@@ -23,6 +23,8 @@ import type {
   StoreDto,
   SupplierDto,
   SyncCommandBatchOutcome,
+  SyncConflictInfo,
+  UnitConversionDto,
 } from './types.js';
 
 const API_BASE = '/api/v1';
@@ -345,6 +347,7 @@ export const api = {
     body: {
       storeId: string;
       invoiceNumber?: string;
+      invoiceFileId?: string;
       items: Array<{
         productId: string;
         inputUnit: string;
@@ -365,6 +368,30 @@ export const api = {
       idempotencyKey: crypto.randomUUID(),
       body: JSON.stringify(body),
     });
+  },
+  uploadInvoiceFile(storeId: string, file: File) {
+    const form = new FormData();
+    form.append('storeId', storeId);
+    form.append('file', file);
+    return apiFetch<{
+      id: string;
+      objectKey: string;
+      mimeType: string;
+      sizeBytes: number;
+      downloadUrl: string;
+    }>('/files/invoices', {
+      method: 'POST',
+      idempotencyKey: crypto.randomUUID(),
+      body: form,
+    });
+  },
+  getFileDownloadUrl(fileId: string) {
+    return apiFetch<{
+      id: string;
+      objectKey: string;
+      mimeType: string;
+      downloadUrl: string;
+    }>(`/files/${encodeURIComponent(fileId)}`);
   },
   getProductInventory(productId: string, storeId: string) {
     return apiFetch<{
@@ -390,7 +417,7 @@ export const api = {
     return apiFetch<PageWrapper<InventoryLedgerEntryDto>>(`/inventory/ledger?${qs.toString()}`);
   },
   createStockAdjustment(body: StockAdjustmentDraft) {
-    return apiFetch<{ id: string }>('/stock-adjustments', {
+    return apiFetch<{ id: string; adjustmentId: string }>('/stock-adjustments', {
       method: 'POST',
       idempotencyKey: crypto.randomUUID(),
       body: JSON.stringify(body),
@@ -431,7 +458,9 @@ export const api = {
   },
   getReconciliation(storeId?: string) {
     const q = storeId ? `?storeId=${encodeURIComponent(storeId)}` : '';
-    return apiFetch<{ data: ReconciliationRowDto[] }>(`/inventory/reconciliation${q}`);
+    return apiFetch<{ storeId: string | null; driftCount: number; drifts: ReconciliationRowDto[] }>(
+      `/inventory/reconciliation${q}`,
+    );
   },
   repairReconciliation(body: {
     storeId: string;
@@ -473,6 +502,13 @@ export const api = {
     if (params.limit) qs.set('limit', String(params.limit));
     const q = qs.toString();
     return apiFetch<PageWrapper<SaleDto>>(`/sales${q ? `?${q}` : ''}`);
+  },
+  voidSale(saleId: string, reason: string) {
+    return apiFetch<SaleDto>(`/sales/${encodeURIComponent(saleId)}/void`, {
+      method: 'POST',
+      idempotencyKey: crypto.randomUUID(),
+      body: JSON.stringify({ reason }),
+    });
   },
   listCustomers(search?: string) {
     const q = search ? `?search=${encodeURIComponent(search)}` : '';
@@ -535,11 +571,29 @@ export const api = {
     if (cursor) qs.set('cursor', cursor);
     return apiFetch<{
       products?: ProductDto[];
+      unitConversions?: Array<UnitConversionDto & { productId: string }>;
       stockBalances?: StockBalanceDto[];
       customers?: CustomerDto[];
-      nextCursor?: string | null;
-      serverWatermark?: string;
+      page?: { nextCursor: string | null; hasMore: boolean };
+      serverTime?: string;
     }>(`/sync/changes?${qs.toString()}`);
+  },
+  listSyncConflicts(storeId?: string) {
+    const qs = new URLSearchParams({ status: 'CONFLICT', limit: '50' });
+    if (storeId) qs.set('storeId', storeId);
+    return apiFetch<
+      PageWrapper<{
+        id: string;
+        commandId: string;
+        deviceId: string;
+        deviceSeq: number;
+        storeId: string;
+        commandType: string;
+        payloadJson: Record<string, unknown>;
+        conflictJson: SyncConflictInfo | null;
+        receivedAt: string;
+      }>
+    >(`/sync/conflicts?${qs.toString()}`);
   },
   resolveSyncConflict(
     commandId: string,
@@ -554,14 +608,15 @@ export const api = {
       }>;
     },
   ) {
-    return apiFetch<{ status: string; result?: Record<string, unknown> }>(
-      `/sync/conflicts/${encodeURIComponent(commandId)}/resolve`,
-      {
-        method: 'POST',
-        idempotencyKey: crypto.randomUUID(),
-        body: JSON.stringify(body),
-      },
-    );
+    return apiFetch<{
+      status: string;
+      result?: Record<string, unknown>;
+      resultJson?: Record<string, unknown>;
+    }>(`/sync/conflicts/${encodeURIComponent(commandId)}/resolve`, {
+      method: 'POST',
+      idempotencyKey: crypto.randomUUID(),
+      body: JSON.stringify(body),
+    });
   },
   getSalesReport(params: { storeId?: string; from?: string; to?: string } = {}) {
     const qs = new URLSearchParams();
@@ -590,11 +645,20 @@ export const api = {
     from?: string;
     to?: string;
   }) {
-    return apiFetch<{ jobId: string; status: string }>('/reports/exports', {
+    return apiFetch<{ exportJobId: string; jobId: string; status: string }>('/reports/exports', {
       method: 'POST',
       idempotencyKey: crypto.randomUUID(),
       body: JSON.stringify(body),
     });
+  },
+  getExportStatus(jobId: string) {
+    return apiFetch<{
+      exportJobId: string;
+      jobId: string;
+      status: string;
+      fileId: string | null;
+      downloadUrl: string | null;
+    }>(`/reports/exports/${encodeURIComponent(jobId)}`);
   },
   listNotifications(unreadOnly = false) {
     const q = unreadOnly ? '?unreadOnly=true' : '';

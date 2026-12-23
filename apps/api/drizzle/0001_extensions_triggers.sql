@@ -103,6 +103,8 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
+-- DEV/CI ONLY: ensures local/CI least-privilege app role exists when init.sql was not mounted.
+-- Production must pre-provision the kirana role out-of-band with a strong secret password.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'kirana') THEN

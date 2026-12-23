@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   Barcode,
   CheckCircle2,
+  History,
   Minus,
   Plus,
+  RotateCcw,
   Search,
   ShoppingCart,
   Trash2,
@@ -32,6 +34,7 @@ import type {
   CustomerDto,
   LocalReceiptRecord,
   ProductDto,
+  SaleDto,
   StockBalanceDto,
 } from '../lib/types.js';
 
@@ -67,8 +70,9 @@ function playScanBeep(enabled: boolean): void {
 }
 
 export default function PosPage() {
-  const { activeStoreId, activeStore, organisation } = useAuth();
+  const { activeStoreId, activeStore, organisation, hasRole } = useAuth();
   const { isOnline, commands, enqueueSaleCommand } = useSync();
+  const canVoidSale = hasRole('OWNER', 'MANAGER');
 
   const [products, setProducts] = useState<ProductDto[]>([]);
   const [stockMap, setStockMap] = useState<Map<string, StockBalanceDto>>(new Map());
@@ -88,6 +92,11 @@ export default function PosPage() {
   } | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
   const [activeReceipt, setActiveReceipt] = useState<LocalReceiptRecord | null>(null);
+  const [showRecentSales, setShowRecentSales] = useState(false);
+  const [recentSales, setRecentSales] = useState<SaleDto[]>([]);
+  const [voidTarget, setVoidTarget] = useState<SaleDto | null>(null);
+  const [voidReason, setVoidReason] = useState('');
+  const [voiding, setVoiding] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const lastKeyTimeRef = useRef<number>(0);
@@ -159,8 +168,49 @@ export default function PosPage() {
 
   const pendingDeductions = useMemo(() => {
     if (!activeStoreId) return new Map<string, number>();
-    return computePendingDeductionsByProduct(commands, activeStoreId);
-  }, [commands, activeStoreId]);
+    const productsById = new Map(products.map((p) => [p.id, p]));
+    return computePendingDeductionsByProduct(commands, activeStoreId, productsById);
+  }, [commands, activeStoreId, products]);
+
+  const loadRecentSales = useCallback(async () => {
+    if (!activeStoreId || !isOnline) return;
+    try {
+      const res = await api.listSales({ storeId: activeStoreId, limit: 20 });
+      setRecentSales(res.data ?? []);
+    } catch {
+      // Ignore transient load error
+    }
+  }, [activeStoreId, isOnline]);
+
+  useEffect(() => {
+    if (showRecentSales) {
+      void loadRecentSales();
+    }
+  }, [showRecentSales, loadRecentSales]);
+
+  const handleVoidSaleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!voidTarget || voidReason.trim().length < 3) return;
+    setVoiding(true);
+    setStatusBanner(null);
+    try {
+      await api.voidSale(voidTarget.saleId, voidReason.trim());
+      setStatusBanner({
+        tone: 'success',
+        text: `Voided sale ${voidTarget.receiptNumber} and restored stock.`,
+      });
+      setVoidTarget(null);
+      setVoidReason('');
+      await Promise.all([loadRecentSales(), loadPosData()]);
+    } catch (err) {
+      setStatusBanner({
+        tone: 'error',
+        text: err instanceof ApiClientError ? err.message : 'Unable to void sale.',
+      });
+    } finally {
+      setVoiding(false);
+    }
+  };
 
   const getEstimatedAvailable = useCallback(
     (product: ProductDto): number => {
@@ -578,15 +628,106 @@ export default function PosPage() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setBeepEnabled((v) => !v)}
-          className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[#334155] bg-[#0E1223] px-3 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#1E293B]"
-        >
-          {beepEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
-          <span>{beepEnabled ? 'Scanner Beep On' : 'Muted'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={!isOnline}
+            onClick={() => setShowRecentSales((v) => !v)}
+            className={`inline-flex min-h-11 items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold disabled:opacity-50 ${
+              showRecentSales
+                ? 'border-[#EF4444] bg-[#EF4444] text-black'
+                : 'border-[#334155] bg-[#0E1223] text-[#F8FAFC] hover:bg-[#1E293B]'
+            }`}
+          >
+            <History className="h-4 w-4" />
+            <span>{showRecentSales ? 'Back to Terminal' : 'Recent Sales'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBeepEnabled((v) => !v)}
+            className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[#334155] bg-[#0E1223] px-3 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#1E293B]"
+          >
+            {beepEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+            <span>{beepEnabled ? 'Scanner Beep On' : 'Muted'}</span>
+          </button>
+        </div>
       </div>
+
+      {showRecentSales && (
+        <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="font-heading text-base font-bold">Recent Completed &amp; Voided Sales</h2>
+            <button
+              type="button"
+              onClick={() => void loadRecentSales()}
+              className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold hover:bg-[#334155]"
+            >
+              Refresh
+            </button>
+          </div>
+          {recentSales.length === 0 ? (
+            <p className="text-xs text-[#94A3B8]">No sales recorded in this store yet.</p>
+          ) : (
+            <div className="overflow-x-auto rounded-lg border border-[#334155] bg-[#020617]">
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead>
+                  <tr className="border-b border-[#334155] text-[#94A3B8]">
+                    <th scope="col" className="px-3 py-2 font-semibold">Receipt #</th>
+                    <th scope="col" className="px-3 py-2 font-semibold">Status</th>
+                    <th scope="col" className="px-3 py-2 font-semibold">Payment</th>
+                    <th scope="col" className="px-3 py-2 text-right font-semibold">Total</th>
+                    {canVoidSale && <th scope="col" className="px-3 py-2 text-right font-semibold">Action</th>}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E293B]">
+                  {recentSales.map((s) => (
+                    <tr key={s.saleId}>
+                      <td className="px-3 py-2 font-mono font-semibold text-[#F8FAFC]">
+                        {s.receiptNumber}
+                      </td>
+                      <td className="px-3 py-2">
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                            s.status === 'VOIDED'
+                              ? 'bg-red-950/70 text-red-300'
+                              : 'bg-emerald-950/60 text-emerald-300'
+                          }`}
+                        >
+                          {s.status ?? 'COMPLETED'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 text-[#94A3B8]">
+                        {s.paymentMethod} · {s.paymentStatus}
+                      </td>
+                      <td className="px-3 py-2 text-right font-bold">
+                        {formatINR(s.totalAmountMinor)}
+                      </td>
+                      {canVoidSale && (
+                        <td className="px-3 py-2 text-right">
+                          {(s.status ?? 'COMPLETED') === 'COMPLETED' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setVoidTarget(s);
+                                setVoidReason('');
+                              }}
+                              className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-1.5 text-xs font-semibold text-red-200 hover:bg-red-950/70"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Void Sale
+                            </button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {statusBanner && (
         <div
@@ -940,6 +1081,54 @@ export default function PosPage() {
       </div>
 
       <ReceiptModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
+
+      {voidTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="void-sale-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-[#334155] bg-[#0E1223] p-5 text-[#F8FAFC] space-y-4">
+            <h2 id="void-sale-title" className="font-heading text-base font-bold">
+              Void Sale · {voidTarget.receiptNumber}
+            </h2>
+            <form onSubmit={(e) => void handleVoidSaleSubmit(e)} className="space-y-3">
+              <div>
+                <label htmlFor="void-reason" className="block text-xs font-semibold text-[#94A3B8]">
+                  Void Reason (min 3 characters)
+                </label>
+                <input
+                  id="void-reason"
+                  type="text"
+                  required
+                  minLength={3}
+                  value={voidReason}
+                  onChange={(e) => setVoidReason(e.target.value)}
+                  placeholder="e.g., Wrong item scanned"
+                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setVoidTarget(null)}
+                  className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-4 py-2 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={voiding || voidReason.trim().length < 3}
+                  className="min-h-11 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black disabled:opacity-50"
+                >
+                  {voiding ? 'Voiding…' : 'Confirm Void'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

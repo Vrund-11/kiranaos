@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { ERROR_CODES } from '@kiranaos/contracts';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { type FastifyReply, type FastifyRequest } from 'fastify';
 import { type Database } from '../db/client.js';
 import { idempotencyKeys } from '../db/schema/index.js';
@@ -55,6 +55,7 @@ export async function runWithIdempotencyTx<T>(
   tx: DbTx,
   params: {
     organisationId: string;
+    storeId?: string | null;
     actorId: string;
     routeKey: string;
     idemKey: string | null;
@@ -64,7 +65,16 @@ export async function runWithIdempotencyTx<T>(
   },
   fn: () => Promise<T>,
 ): Promise<{ replay: boolean; statusCode: number; body: T }> {
-  const { organisationId, actorId, routeKey, idemKey, payload, statusCode, ttlDays = 7 } = params;
+  const {
+    organisationId,
+    storeId = null,
+    actorId,
+    routeKey,
+    idemKey,
+    payload,
+    statusCode,
+    ttlDays = 7,
+  } = params;
 
   if (!idemKey) {
     const body = await fn();
@@ -73,6 +83,9 @@ export async function runWithIdempotencyTx<T>(
 
   const requestHash = hashRequestPayload(payload);
   const now = new Date();
+  const storeScopeCond = storeId
+    ? eq(idempotencyKeys.storeId, storeId)
+    : isNull(idempotencyKeys.storeId);
 
   const findExisting = async () => {
     const [existing] = await tx
@@ -81,6 +94,8 @@ export async function runWithIdempotencyTx<T>(
       .where(
         and(
           eq(idempotencyKeys.organisationId, organisationId),
+          eq(idempotencyKeys.actorId, actorId),
+          storeScopeCond,
           eq(idempotencyKeys.routeKey, routeKey),
           eq(idempotencyKeys.idemKey, idemKey),
         ),
@@ -105,7 +120,7 @@ export async function runWithIdempotencyTx<T>(
     };
   }
 
-  const lockNs = `${organisationId}:${routeKey}`;
+  const lockNs = `${organisationId}:${actorId}:${storeId ?? 'org'}:${routeKey}`;
   const lockRes = await tx.execute(
     sql`SELECT pg_try_advisory_xact_lock(hashtext(${lockNs}), hashtext(${idemKey})) AS acquired`,
   );
@@ -141,6 +156,7 @@ export async function runWithIdempotencyTx<T>(
     await tx
       .update(idempotencyKeys)
       .set({
+        storeId,
         actorId,
         requestHash,
         statusCode,
@@ -151,6 +167,7 @@ export async function runWithIdempotencyTx<T>(
   } else {
     await tx.insert(idempotencyKeys).values({
       organisationId,
+      storeId,
       actorId,
       routeKey,
       idemKey,

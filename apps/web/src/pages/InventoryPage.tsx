@@ -179,7 +179,7 @@ export default function InventoryPage() {
     setBanner(null);
     try {
       const res = await api.getReconciliation(activeStoreId);
-      setReconRows(res.data ?? []);
+      setReconRows(res.drifts ?? []);
     } catch (err) {
       setBanner({
         tone: 'error',
@@ -600,7 +600,9 @@ export default function InventoryPage() {
                   onChange={(e) => setAdjReason(e.target.value as StockAdjustmentReason)}
                   className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC]"
                 >
-                  {STOCK_ADJUSTMENT_REASON_ENUM.map((r) => (
+                  {STOCK_ADJUSTMENT_REASON_ENUM.filter(
+                    (r) => r !== 'RECONCILIATION_REPAIR',
+                  ).map((r) => (
                     <option key={r} value={r}>
                       {r}
                     </option>

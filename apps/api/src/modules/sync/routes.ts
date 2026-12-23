@@ -1,16 +1,21 @@
 import { type Env } from '@kiranaos/config';
 import {
+  calculateLineAmounts,
   ContractDomainError,
+  convertToBaseUnit,
   CreateCreditPaymentSchema,
   CreateSaleSchema,
   CreateStockAdjustmentSchema,
   ERROR_CODES,
   formatScaled4,
+  OUTBOX_EVENT_TYPES,
   parseCommandId,
   parseQuantity4,
   ResolveSyncConflictSchema,
+  sumInvoiceLines,
   SyncChangesQuerySchema,
   SyncCommandsBatchSchema,
+  type TaxMode,
   UuidSchema,
 } from '@kiranaos/contracts';
 import { and, asc, desc, eq, gt, inArray, isNull, lt, or, sql } from 'drizzle-orm';
@@ -21,13 +26,15 @@ import {
   customers,
   deviceRegistrations,
   notifications,
+  organisations,
   outboxEvents,
   products,
   stockBalances,
+  stores,
   syncCommands,
   unitConversions,
 } from '../../db/schema/index.js';
-import { buildCursorPage, decodeCursor, encodeCursor } from '../../lib/cursor.js';
+import { buildCursorPage, decodeCursor } from '../../lib/cursor.js';
 import { AppError } from '../../lib/errors.js';
 import {
   extractIdempotencyKey,
@@ -41,10 +48,55 @@ import {
   executeSaleInTx,
   executeStockAdjustmentInTx,
   extractPgCode,
+  getStoreLocalDate,
+  lockStockAndBatches,
+  selectFefoOrFifoBatches,
   StockConflictError,
   withRetryableLockTx,
 } from '../../lib/stock-tx.js';
 import { createAuthHelpers, requireStoreAccess } from '../../plugins/auth.js';
+
+interface TableCursor {
+  t: string;
+  id: string;
+}
+
+interface CompoundSyncCursor {
+  v: 2;
+  p: TableCursor | null;
+  u: TableCursor | null;
+  b: TableCursor | null;
+  c: TableCursor | null;
+}
+
+function encodeCompoundSyncCursor(c: Omit<CompoundSyncCursor, 'v'>): string | null {
+  if (!c.p && !c.u && !c.b && !c.c) return null;
+  return Buffer.from(JSON.stringify({ v: 2, ...c }), 'utf8').toString('base64url');
+}
+
+function decodeCompoundSyncCursor(raw: string): Omit<CompoundSyncCursor, 'v'> {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Partial<CompoundSyncCursor>;
+    if (parsed && parsed.v === 2) {
+      return {
+        p: parsed.p ?? null,
+        u: parsed.u ?? null,
+        b: parsed.b ?? null,
+        c: parsed.c ?? null,
+      };
+    }
+  } catch {
+    // Fall back to legacy single-table cursor format
+  }
+  const legacy = decodeCursor(raw);
+  return { p: legacy, u: legacy, b: legacy, c: legacy };
+}
+
+function parseFactorScaled6(factor: string): bigint {
+  const trimmed = factor.trim();
+  const [whole = '0', frac = ''] = trimmed.split('.');
+  return BigInt(whole) * 1_000_000n + BigInt(frac.padEnd(6, '0').slice(0, 6));
+}
 
 const SyncCreateSalePayloadSchema = CreateSaleSchema.omit({ storeId: true });
 const SyncCreateCreditPaymentPayloadSchema = CreateCreditPaymentSchema.omit({ storeId: true }).extend({
@@ -274,6 +326,13 @@ export async function registerSyncRoutes(
                 );
               }
               const parsed = SyncCreateStockAdjustmentPayloadSchema.parse(cmd.payload);
+              if (parsed.reasonCode === 'RECONCILIATION_REPAIR') {
+                throw new AppError(
+                  403,
+                  ERROR_CODES.FORBIDDEN,
+                  'RECONCILIATION_REPAIR must use the OWNER-only reconciliation repair endpoint.',
+                );
+              }
               return executeStockAdjustmentInTx(subTx, {
                 organisationId: orgId,
                 storeId: body.storeId,
@@ -401,10 +460,8 @@ export async function registerSyncRoutes(
           .where(eq(deviceRegistrations.id, registeredDevice.id));
       }
 
-      const syncCursor = encodeCursor(new Date(), '00000000-0000-0000-0000-000000000000');
       return reply.status(200).send({
         results: resultsByIdx,
-        syncCursor,
       });
     },
   );
@@ -422,15 +479,15 @@ export async function registerSyncRoutes(
         'INVENTORY_CLERK',
       ]);
 
-      const cur = query.cursor ? decodeCursor(query.cursor) : null;
-      const curDate = cur ? new Date(cur.t) : null;
+      const cur = query.cursor ? decodeCompoundSyncCursor(query.cursor) : null;
 
       const productConds = [eq(products.organisationId, orgId)];
-      if (curDate && cur) {
+      if (cur?.p) {
+        const curDate = new Date(cur.p.t);
         productConds.push(
           or(
             gt(products.updatedAt, curDate),
-            and(eq(products.updatedAt, curDate), gt(products.id, cur.id)),
+            and(eq(products.updatedAt, curDate), gt(products.id, cur.p.id)),
           )!,
         );
       } else {
@@ -438,11 +495,12 @@ export async function registerSyncRoutes(
       }
 
       const unitConds = [eq(unitConversions.organisationId, orgId)];
-      if (curDate && cur) {
+      if (cur?.u) {
+        const curDate = new Date(cur.u.t);
         unitConds.push(
           or(
             gt(unitConversions.updatedAt, curDate),
-            and(eq(unitConversions.updatedAt, curDate), gt(unitConversions.id, cur.id)),
+            and(eq(unitConversions.updatedAt, curDate), gt(unitConversions.id, cur.u.id)),
           )!,
         );
       }
@@ -451,21 +509,23 @@ export async function registerSyncRoutes(
         eq(stockBalances.organisationId, orgId),
         eq(stockBalances.storeId, query.storeId),
       ];
-      if (curDate && cur) {
+      if (cur?.b) {
+        const curDate = new Date(cur.b.t);
         balanceConds.push(
           or(
             gt(stockBalances.updatedAt, curDate),
-            and(eq(stockBalances.updatedAt, curDate), gt(stockBalances.id, cur.id)),
+            and(eq(stockBalances.updatedAt, curDate), gt(stockBalances.id, cur.b.id)),
           )!,
         );
       }
 
       const customerConds = [eq(customers.organisationId, orgId)];
-      if (curDate && cur) {
+      if (cur?.c) {
+        const curDate = new Date(cur.c.t);
         customerConds.push(
           or(
             gt(customers.updatedAt, curDate),
-            and(eq(customers.updatedAt, curDate), gt(customers.id, cur.id)),
+            and(eq(customers.updatedAt, curDate), gt(customers.id, cur.c.id)),
           )!,
         );
       } else {
@@ -510,27 +570,21 @@ export async function registerSyncRoutes(
       const slicedBalances = balanceRows.slice(0, query.limit);
       const slicedCustomers = customerRows.slice(0, query.limit);
 
-      let maxT: Date | null = curDate;
-      let maxId = cur?.id ?? '00000000-0000-0000-0000-000000000000';
-      const trackMax = (rows: ReadonlyArray<{ updatedAt: Date; id: string }>) => {
-        for (const r of rows) {
-          if (
-            !maxT ||
-            r.updatedAt > maxT ||
-            (r.updatedAt.getTime() === maxT.getTime() && r.id > maxId)
-          ) {
-            maxT = r.updatedAt;
-            maxId = r.id;
-          }
-        }
+      const nextTableCursor = (
+        rows: ReadonlyArray<{ updatedAt: Date; id: string }>,
+        prev: TableCursor | null,
+      ): TableCursor | null => {
+        if (rows.length === 0) return prev;
+        const last = rows[rows.length - 1]!;
+        return { t: last.updatedAt.toISOString(), id: last.id };
       };
 
-      trackMax(slicedProducts);
-      trackMax(slicedUnits);
-      trackMax(slicedBalances);
-      trackMax(slicedCustomers);
-
-      const nextCursor = maxT ? encodeCursor(maxT, maxId) : null;
+      const nextCursor = encodeCompoundSyncCursor({
+        p: nextTableCursor(slicedProducts, cur?.p ?? null),
+        u: nextTableCursor(slicedUnits, cur?.u ?? null),
+        b: nextTableCursor(slicedBalances, cur?.b ?? null),
+        c: nextTableCursor(slicedCustomers, cur?.c ?? null),
+      });
 
       return reply.status(200).send({
         products: slicedProducts,
@@ -607,18 +661,37 @@ export async function registerSyncRoutes(
 
   app.post(
     '/sync/conflicts/:commandId/resolve',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER', 'CASHIER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { commandId } = z.object({ commandId: z.string().min(1).max(64) }).parse(request.params);
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = ResolveSyncConflictSchema.parse(request.body);
 
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        const [cmd] = await tx
+          .select()
+          .from(syncCommands)
+          .where(
+            and(
+              eq(syncCommands.organisationId, orgId),
+              eq(syncCommands.commandId, commandId),
+            ),
+          )
+          .for('update')
+          .limit(1);
+
+        if (!cmd) {
+          throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Sync command not found.');
+        }
+
+        await requireStoreAccess(tx, request.auth!, cmd.storeId, ['OWNER', 'MANAGER']);
+
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: cmd.storeId,
             actorId: request.auth!.userId,
             routeKey: `POST /api/v1/sync/conflicts/${commandId}/resolve`,
             idemKey,
@@ -626,28 +699,6 @@ export async function registerSyncRoutes(
             statusCode: 200,
           },
           async () => {
-            const [cmd] = await tx
-              .select()
-              .from(syncCommands)
-              .where(
-                and(
-                  eq(syncCommands.organisationId, orgId),
-                  eq(syncCommands.commandId, commandId),
-                ),
-              )
-              .for('update')
-              .limit(1);
-
-            if (!cmd) {
-              throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Sync command not found.');
-            }
-
-            await requireStoreAccess(db, request.auth!, cmd.storeId, [
-              'OWNER',
-              'MANAGER',
-              'CASHIER',
-            ]);
-
             if (cmd.status !== 'CONFLICT') {
               throw new AppError(
                 409,
@@ -672,77 +723,340 @@ export async function registerSyncRoutes(
 
             let resolutionResult: Record<string, unknown> | null = null;
 
-            if (body.action === 'VOID') {
-              resolutionResult = { voided: true, reason: body.reason ?? 'Voided by user' };
-            } else if (cmd.commandType === 'CREATE_SALE') {
-              const parsed = SyncCreateSalePayloadSchema.parse(cmd.payloadJson);
-              let itemsToSell = parsed.items;
+            if (cmd.commandType === 'CREATE_SALE') {
+              if (body.action === 'VOID') {
+                resolutionResult = { voided: true, reason: body.reason ?? 'Voided by user' };
+              } else {
+                const parsed = SyncCreateSalePayloadSchema.parse(cmd.payloadJson);
+                let itemsToSell = parsed.items;
 
-              if (body.action === 'ADJUST_QTY') {
-                if (!body.adjustedItems || body.adjustedItems.length === 0) {
-                  throw new AppError(
-                    400,
-                    ERROR_CODES.VALIDATION_ERROR,
-                    'adjustedItems is required for ADJUST_QTY.',
-                  );
-                }
-                itemsToSell = body.adjustedItems;
-              } else if (body.action === 'PARTIAL') {
-                // Clamp each item quantity to currently available stock if positive
-                const clamped: typeof parsed.items = [];
-                for (const item of parsed.items) {
-                  const [bal] = await tx
+                if (body.action === 'ADJUST_QTY') {
+                  if (!body.adjustedItems || body.adjustedItems.length === 0) {
+                    throw new AppError(
+                      400,
+                      ERROR_CODES.VALIDATION_ERROR,
+                      'adjustedItems is required for ADJUST_QTY.',
+                    );
+                  }
+                  const origQtyByKey = new Map<string, bigint>();
+                  const origDiscountByKey = new Map<string, number>();
+                  for (const orig of parsed.items) {
+                    const key = `${orig.productId}:${orig.inputUnit}`;
+                    origQtyByKey.set(
+                      key,
+                      (origQtyByKey.get(key) ?? 0n) + parseQuantity4(orig.inputQuantity),
+                    );
+                    origDiscountByKey.set(
+                      key,
+                      (origDiscountByKey.get(key) ?? 0) + (orig.discountMinor ?? 0),
+                    );
+                  }
+
+                  const adjQtyByKey = new Map<string, bigint>();
+                  const adjDiscountByKey = new Map<string, number>();
+                  for (const adj of body.adjustedItems) {
+                    const key = `${adj.productId}:${adj.inputUnit}`;
+                    if (!origQtyByKey.has(key)) {
+                      throw new AppError(
+                        400,
+                        ERROR_CODES.VALIDATION_ERROR,
+                        `adjustedItems contains product/unit (${adj.productId}, ${adj.inputUnit}) not in original command.`,
+                      );
+                    }
+                    adjQtyByKey.set(
+                      key,
+                      (adjQtyByKey.get(key) ?? 0n) + parseQuantity4(adj.inputQuantity),
+                    );
+                    adjDiscountByKey.set(
+                      key,
+                      (adjDiscountByKey.get(key) ?? 0) + (adj.discountMinor ?? 0),
+                    );
+                  }
+
+                  for (const [key, qty] of adjQtyByKey) {
+                    if (qty > (origQtyByKey.get(key) ?? 0n)) {
+                      throw new AppError(
+                        400,
+                        ERROR_CODES.VALIDATION_ERROR,
+                        'adjustedItems quantity cannot exceed original command quantity.',
+                      );
+                    }
+                    if ((adjDiscountByKey.get(key) ?? 0) > (origDiscountByKey.get(key) ?? 0)) {
+                      throw new AppError(
+                        400,
+                        ERROR_CODES.VALIDATION_ERROR,
+                        'adjustedItems discount cannot exceed original command discount.',
+                      );
+                    }
+                  }
+                  itemsToSell = body.adjustedItems;
+                } else if (body.action === 'PARTIAL') {
+                  const [storeRow] = await tx
                     .select()
-                    .from(stockBalances)
+                    .from(stores)
+                    .where(and(eq(stores.organisationId, orgId), eq(stores.id, cmd.storeId)))
+                    .limit(1);
+                  if (!storeRow) {
+                    throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Store not found.');
+                  }
+
+                  const storeLocalDate = await getStoreLocalDate(tx, storeRow.timezone);
+                  const itemProductIds = Array.from(new Set(parsed.items.map((i) => i.productId)));
+                  const prodRows = await tx
+                    .select()
+                    .from(products)
                     .where(
                       and(
-                        eq(stockBalances.organisationId, orgId),
-                        eq(stockBalances.storeId, cmd.storeId),
-                        eq(stockBalances.productId, item.productId),
+                        eq(products.organisationId, orgId),
+                        inArray(products.id, itemProductIds),
+                        isNull(products.deletedAt),
                       ),
-                    )
+                    );
+                  const prodMap = new Map(prodRows.map((p) => [p.id, p]));
+
+                  const convRows = await tx
+                    .select()
+                    .from(unitConversions)
+                    .where(
+                      and(
+                        eq(unitConversions.organisationId, orgId),
+                        inArray(unitConversions.productId, itemProductIds),
+                      ),
+                    );
+                  const convMap = new Map(
+                    convRows.map((c) => [`${c.productId}:${c.unitCode}`, c.factorToBase]),
+                  );
+
+                  const { balanceMap, batchMap } = await lockStockAndBatches(
+                    tx,
+                    orgId,
+                    itemProductIds.map((productId) => ({ storeId: cmd.storeId, productId })),
+                  );
+
+                  const remainingBaseByProd = new Map<string, bigint>();
+                  for (const pid of itemProductIds) {
+                    const bal = balanceMap.get(`${cmd.storeId}:${pid}`);
+                    const prod = prodMap.get(pid);
+                    const netBal = bal
+                      ? parseQuantity4(bal.quantityOnHand, { allowZero: true }) -
+                        parseQuantity4(bal.quantityReserved, { allowZero: true })
+                      : 0n;
+                    const batches = (batchMap.get(`${cmd.storeId}:${pid}`) ?? []).map((b) => ({
+                      ...b,
+                      quantity: b.quantity,
+                    }));
+                    const sel = selectFefoOrFifoBatches(batches, 10n ** 15n, {
+                      trackExpiry: prod?.trackExpiry ?? false,
+                      storeLocalDate,
+                      allowExpiredOverride: false,
+                    });
+                    const sellable =
+                      netBal < sel.availableSellableScaled4
+                        ? netBal < 0n
+                          ? 0n
+                          : netBal
+                        : sel.availableSellableScaled4;
+                    remainingBaseByProd.set(pid, sellable);
+                  }
+
+                  const clamped: typeof parsed.items = [];
+                  for (const item of parsed.items) {
+                    const prod = prodMap.get(item.productId);
+                    if (!prod || !prod.active) continue;
+                    const factorStr =
+                      item.inputUnit === prod.baseUnit
+                        ? '1.000000'
+                        : convMap.get(`${prod.id}:${item.inputUnit}`);
+                    if (!factorStr) continue;
+
+                    const factorScaled6 = parseFactorScaled6(factorStr);
+                    const availBase = remainingBaseByProd.get(prod.id) ?? 0n;
+                    let maxInputScaled4 = (availBase * 1_000_000n) / factorScaled6;
+                    if (!prod.allowFractional) {
+                      maxInputScaled4 = (maxInputScaled4 / 10_000n) * 10_000n;
+                    }
+                    const reqInputScaled4 = parseQuantity4(item.inputQuantity);
+                    const takeInputScaled4 =
+                      maxInputScaled4 < reqInputScaled4 ? maxInputScaled4 : reqInputScaled4;
+
+                    if (takeInputScaled4 > 0n) {
+                      const takeBaseScaled4 = (takeInputScaled4 * factorScaled6) / 1_000_000n;
+                      remainingBaseByProd.set(prod.id, availBase - takeBaseScaled4);
+                      const scaledDiscount = Math.floor(
+                        ((item.discountMinor ?? 0) * Number(takeInputScaled4)) /
+                          Number(reqInputScaled4),
+                      );
+                      clamped.push({
+                        ...item,
+                        inputQuantity: formatScaled4(takeInputScaled4),
+                        discountMinor: scaledDiscount,
+                      });
+                    }
+                  }
+
+                  if (clamped.length === 0) {
+                    throw new AppError(
+                      409,
+                      ERROR_CODES.INSUFFICIENT_STOCK,
+                      'Zero sellable stock available for partial fulfillment.',
+                    );
+                  }
+                  itemsToSell = clamped;
+                }
+
+                // Re-clamp split payment amountPaidMinor if items were reduced
+                let effectiveAmountPaidMinor = parsed.amountPaidMinor;
+                if (
+                  parsed.paymentMethod === 'SPLIT' &&
+                  (body.action === 'ADJUST_QTY' || body.action === 'PARTIAL')
+                ) {
+                  const [orgRow] = await tx
+                    .select({ taxMode: organisations.taxMode })
+                    .from(organisations)
+                    .where(eq(organisations.id, orgId))
                     .limit(1);
-                  const avail = bal
+                  const taxMode = (orgRow?.taxMode as TaxMode) ?? 'EXCLUSIVE';
+                  const prodIds = Array.from(new Set(itemsToSell.map((i) => i.productId)));
+                  const prodRows = await tx
+                    .select()
+                    .from(products)
+                    .where(and(eq(products.organisationId, orgId), inArray(products.id, prodIds)));
+                  const prodMap = new Map(prodRows.map((p) => [p.id, p]));
+                  const convRows = await tx
+                    .select()
+                    .from(unitConversions)
+                    .where(
+                      and(
+                        eq(unitConversions.organisationId, orgId),
+                        inArray(unitConversions.productId, prodIds),
+                      ),
+                    );
+                  const convMap = new Map(
+                    convRows.map((c) => [`${c.productId}:${c.unitCode}`, c.factorToBase]),
+                  );
+                  const lines = itemsToSell.map((it) => {
+                    const p = prodMap.get(it.productId)!;
+                    const factor =
+                      it.inputUnit === p.baseUnit
+                        ? '1.000000'
+                        : (convMap.get(`${p.id}:${it.inputUnit}`) ?? '1.000000');
+                    const converted = convertToBaseUnit({
+                      inputQuantity: it.inputQuantity,
+                      factorToBase: factor,
+                      allowFractional: p.allowFractional,
+                    });
+                    return calculateLineAmounts({
+                      unitPriceMinor: BigInt(p.sellingPriceMinor),
+                      qtyBaseScaled4: converted.baseScaled4,
+                      discountMinor: BigInt(it.discountMinor ?? 0),
+                      taxRateBps: p.taxRateBps,
+                      taxMode,
+                    });
+                  });
+                  const totals = sumInvoiceLines(lines, taxMode);
+                  effectiveAmountPaidMinor = Math.min(
+                    parsed.amountPaidMinor,
+                    Number(totals.totalAmountMinor),
+                  );
+                }
+
+                const saleRes = await executeSaleInTx(tx, {
+                  organisationId: orgId,
+                  storeId: cmd.storeId,
+                  actorId: request.auth!.userId,
+                  customerId: parsed.customerId ?? null,
+                  paymentMethod: parsed.paymentMethod,
+                  amountPaidMinor: effectiveAmountPaidMinor,
+                  items: itemsToSell,
+                  commandId: cmd.commandId,
+                  overrideBy: body.action === 'OVERRIDE' ? request.auth!.userId : null,
+                  overrideReason:
+                    body.action === 'OVERRIDE'
+                      ? (body.reason ?? 'Manager sync override')
+                      : null,
+                  allowExpiredOverride: body.action === 'OVERRIDE',
+                  canApplyDiscount: isManagerOrOwner,
+                });
+                resolutionResult = saleRes as unknown as Record<string, unknown>;
+              }
+            } else if (cmd.commandType === 'CREATE_STOCK_ADJUSTMENT') {
+              if (body.action === 'VOID') {
+                resolutionResult = { voided: true, reason: body.reason ?? 'Voided by manager' };
+              } else if (body.action === 'PARTIAL') {
+                const parsed = SyncCreateStockAdjustmentPayloadSchema.parse(cmd.payloadJson);
+                if (parsed.reasonCode === 'RECONCILIATION_REPAIR') {
+                  throw new AppError(
+                    403,
+                    ERROR_CODES.FORBIDDEN,
+                    'RECONCILIATION_REPAIR must use the OWNER-only reconciliation repair endpoint.',
+                  );
+                }
+                const prodIds = Array.from(new Set(parsed.items.map((i) => i.productId)));
+                const { balanceMap } = await lockStockAndBatches(
+                  tx,
+                  orgId,
+                  prodIds.map((productId) => ({ storeId: cmd.storeId, productId })),
+                );
+                const availByProd = new Map<string, bigint>();
+                for (const pid of prodIds) {
+                  const bal = balanceMap.get(`${cmd.storeId}:${pid}`);
+                  const net = bal
                     ? parseQuantity4(bal.quantityOnHand, { allowZero: true }) -
                       parseQuantity4(bal.quantityReserved, { allowZero: true })
                     : 0n;
-                  const reqScaled = parseQuantity4(item.inputQuantity);
-                  const take = avail < reqScaled ? avail : reqScaled;
+                  availByProd.set(pid, net < 0n ? 0n : net);
+                }
+
+                const clampedItems: typeof parsed.items = [];
+                for (const it of parsed.items) {
+                  const trimmed = it.quantityDelta.trim();
+                  if (!trimmed.startsWith('-')) {
+                    clampedItems.push(it);
+                    continue;
+                  }
+                  const deductReq = parseQuantity4(trimmed.slice(1));
+                  const avail = availByProd.get(it.productId) ?? 0n;
+                  const take = avail < deductReq ? avail : deductReq;
                   if (take > 0n) {
-                    clamped.push({
-                      ...item,
-                      inputQuantity: formatScaled4(take),
+                    availByProd.set(it.productId, avail - take);
+                    clampedItems.push({
+                      ...it,
+                      quantityDelta: `-${formatScaled4(take)}`,
                     });
                   }
                 }
-                if (clamped.length === 0) {
+                if (clampedItems.length === 0) {
                   throw new AppError(
                     409,
                     ERROR_CODES.INSUFFICIENT_STOCK,
-                    'Zero sellable stock available for partial fulfillment.',
+                    'Zero sellable stock available for partial stock adjustment.',
                   );
                 }
-                itemsToSell = clamped;
+                const adjRes = await executeStockAdjustmentInTx(tx, {
+                  organisationId: orgId,
+                  storeId: cmd.storeId,
+                  actorId: request.auth!.userId,
+                  reasonCode: parsed.reasonCode,
+                  notes: parsed.notes ?? null,
+                  items: clampedItems,
+                  commandId: cmd.commandId,
+                });
+                resolutionResult = adjRes as unknown as Record<string, unknown>;
+              } else {
+                throw new AppError(
+                  400,
+                  ERROR_CODES.VALIDATION_ERROR,
+                  `Action ${body.action} is not supported for CREATE_STOCK_ADJUSTMENT; use PARTIAL or VOID.`,
+                );
               }
-
-              const saleRes = await executeSaleInTx(tx, {
-                organisationId: orgId,
-                storeId: cmd.storeId,
-                actorId: request.auth!.userId,
-                customerId: parsed.customerId ?? null,
-                paymentMethod: parsed.paymentMethod,
-                amountPaidMinor: parsed.amountPaidMinor,
-                items: itemsToSell,
-                commandId: cmd.commandId,
-                overrideBy: body.action === 'OVERRIDE' ? request.auth!.userId : null,
-                overrideReason:
-                  body.action === 'OVERRIDE'
-                    ? (body.reason ?? 'Manager sync override')
-                    : (parsed.overrideReason ?? null),
-                allowExpiredOverride: body.action === 'OVERRIDE',
-                canApplyDiscount: isManagerOrOwner,
-              });
-              resolutionResult = saleRes as unknown as Record<string, unknown>;
+            } else if (body.action === 'VOID') {
+              resolutionResult = { voided: true, reason: body.reason ?? 'Voided by manager' };
+            } else {
+              throw new AppError(
+                409,
+                ERROR_CODES.INVALID_STATE_TRANSITION,
+                `Conflict resolution action ${body.action} is not supported for ${cmd.commandType}.`,
+              );
             }
 
             const [updated] = await tx
@@ -760,7 +1074,7 @@ export async function registerSyncRoutes(
             await tx.insert(outboxEvents).values({
               organisationId: orgId,
               storeId: cmd.storeId,
-              eventType: 'SYNC_CONFLICT_RESOLVED',
+              eventType: OUTBOX_EVENT_TYPES.SYNC_CONFLICT_RESOLVED,
               aggregateType: 'SYNC_COMMAND',
               aggregateId: cmd.id,
               payloadJson: {
@@ -770,10 +1084,13 @@ export async function registerSyncRoutes(
               },
             });
 
-            return updated!;
+            return {
+              ...updated!,
+              result: resolutionResult,
+            };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },

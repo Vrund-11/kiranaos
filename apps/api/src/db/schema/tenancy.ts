@@ -81,6 +81,8 @@ export const memberships = pgTable(
     role: varchar('role', { length: 24 }).notNull(),
     status: varchar('status', { length: 20 }).notNull().default('ACTIVE'),
     invitedBy: uuid('invited_by').references(() => users.id),
+    inviteTokenHash: char('invite_token_hash', { length: 64 }),
+    inviteExpiresAt: timestamp('invite_expires_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -99,6 +101,9 @@ export const memberships = pgTable(
       t.userId,
       sql`COALESCE(${t.storeId}, '00000000-0000-0000-0000-000000000000'::uuid)`,
     ),
+    uniqueIndex('memberships_invite_token_hash_uidx')
+      .on(t.inviteTokenHash)
+      .where(sql`${t.inviteTokenHash} IS NOT NULL`),
   ],
 );
 

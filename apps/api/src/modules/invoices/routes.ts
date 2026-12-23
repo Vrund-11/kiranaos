@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { type Env } from '@kiranaos/config';
-import { ERROR_CODES, UuidSchema } from '@kiranaos/contracts';
+import { ERROR_CODES, OUTBOX_EVENT_TYPES, UuidSchema } from '@kiranaos/contracts';
 import { and, eq } from 'drizzle-orm';
 import { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
@@ -14,7 +14,9 @@ import {
 } from '../../lib/idempotency.js';
 import {
   createPresignedS3Url,
+  deleteObjectFromMinio,
   detectAllowedInvoiceMime,
+  getObjectFromMinio,
   headObjectInMinio,
   putObjectToMinio,
 } from '../../lib/s3.js';
@@ -40,7 +42,20 @@ const ALLOWED_EXT_BY_MIME: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
+  'text/csv': 'csv',
+  'text/csv; charset=utf-8': 'csv',
 };
+
+function buildDownloadUrl(env: Env, objectKey: string, mimeType: string): string {
+  const ext = ALLOWED_EXT_BY_MIME[mimeType] ?? 'bin';
+  return createPresignedS3Url(env, {
+    method: 'GET',
+    objectKey,
+    expiresInSec: 300,
+    responseContentDisposition: `attachment; filename="invoice.${ext}"`,
+    responseContentType: mimeType,
+  });
+}
 
 export async function registerInvoiceRoutes(
   app: FastifyInstance,
@@ -60,13 +75,27 @@ export async function registerInvoiceRoutes(
         throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Expected multipart/form-data upload.');
       }
 
-      const filePart = await request.file();
-      if (!filePart) {
+      let storeIdRaw: string | undefined;
+      let buf: Buffer | null = null;
+      let declaredMime: string | undefined;
+
+      for await (const part of request.parts()) {
+        if (part.type === 'field' && part.fieldname === 'storeId') {
+          storeIdRaw = String(part.value);
+        } else if (part.type === 'file') {
+          const fileBuf = await part.toBuffer();
+          if (part.file.truncated || fileBuf.length > env.MAX_UPLOAD_BYTES) {
+            throw new AppError(413, ERROR_CODES.FILE_TOO_LARGE, 'File exceeds maximum upload size.');
+          }
+          buf = fileBuf;
+          declaredMime = part.mimetype;
+        }
+      }
+
+      if (!buf) {
         throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Missing file field in upload.');
       }
 
-      const fields = filePart.fields as Record<string, { value?: string } | undefined>;
-      const storeIdRaw = fields.storeId?.value;
       const storeIdParsed = UuidSchema.safeParse(storeIdRaw);
       if (!storeIdParsed.success) {
         throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Valid storeId field is required.');
@@ -78,7 +107,6 @@ export async function registerInvoiceRoutes(
         'INVENTORY_CLERK',
       ]);
 
-      const buf = await filePart.toBuffer();
       if (buf.length === 0) {
         throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Uploaded file is empty.');
       }
@@ -86,7 +114,7 @@ export async function registerInvoiceRoutes(
         throw new AppError(413, ERROR_CODES.FILE_TOO_LARGE, 'File exceeds maximum upload size.');
       }
 
-      const detectedMime = detectAllowedInvoiceMime(buf, filePart.mimetype);
+      const detectedMime = detectAllowedInvoiceMime(buf, declaredMime);
       if (!detectedMime) {
         throw new AppError(
           415,
@@ -99,68 +127,79 @@ export async function registerInvoiceRoutes(
       const ext = ALLOWED_EXT_BY_MIME[detectedMime] ?? 'bin';
       const objectKey = `invoices/${orgId}/${storeId}/${crypto.randomUUID()}.${ext}`;
 
-      const outcome = await db.transaction((tx) =>
-        runWithIdempotencyTx(
-          tx,
-          {
-            organisationId: orgId,
-            actorId: request.auth!.userId,
-            routeKey: 'POST /api/v1/files/invoices',
-            idemKey,
-            payload: { storeId, sha256, sizeBytes: buf.length, mimeType: detectedMime },
-            statusCode: 201,
-          },
-          async () => {
-            await putObjectToMinio(env, {
-              objectKey,
-              body: buf,
-              contentType: detectedMime,
-            });
+      await putObjectToMinio(env, {
+        objectKey,
+        body: buf,
+        contentType: detectedMime,
+      });
 
-            const ocrStatus = env.OCR_ENABLED ? 'PENDING' : 'SKIPPED';
-            const [created] = await tx
-              .insert(uploadedFiles)
-              .values({
-                organisationId: orgId,
-                storeId,
-                uploadedBy: request.auth!.userId,
-                purpose: 'PURCHASE_INVOICE',
-                objectKey,
-                mimeType: detectedMime,
-                sizeBytes: buf.length,
-                sha256,
-                ocrStatus,
-              })
-              .returning();
-
-            if (env.OCR_ENABLED) {
-              await tx.insert(outboxEvents).values({
-                organisationId: orgId,
-                storeId,
-                eventType: 'INVOICE_OCR_REQUESTED',
-                aggregateType: 'UPLOADED_FILE',
-                aggregateId: created!.id,
-                payloadJson: {
-                  fileId: created!.id,
+      let outcome;
+      try {
+        outcome = await db.transaction(async (tx) => {
+          await requireStoreAccess(tx, request.auth!, storeId, [
+            'OWNER',
+            'MANAGER',
+            'INVENTORY_CLERK',
+          ]);
+          return runWithIdempotencyTx(
+            tx,
+            {
+              organisationId: orgId,
+              storeId,
+              actorId: request.auth!.userId,
+              routeKey: 'POST /api/v1/files/invoices',
+              idemKey,
+              payload: { storeId, sha256, sizeBytes: buf.length, mimeType: detectedMime },
+              statusCode: 201,
+            },
+            async () => {
+              const ocrStatus = env.OCR_ENABLED ? 'PENDING' : 'SKIPPED';
+              const [created] = await tx
+                .insert(uploadedFiles)
+                .values({
+                  organisationId: orgId,
+                  storeId,
+                  uploadedBy: request.auth!.userId,
+                  purpose: 'PURCHASE_INVOICE',
                   objectKey,
                   mimeType: detectedMime,
-                },
-              });
-            }
+                  sizeBytes: buf.length,
+                  sha256,
+                  ocrStatus,
+                })
+                .returning();
 
-            const downloadUrl = createPresignedS3Url(env, {
-              method: 'GET',
-              objectKey: created!.objectKey,
-              expiresInSec: 300,
-            });
+              if (env.OCR_ENABLED) {
+                await tx.insert(outboxEvents).values({
+                  organisationId: orgId,
+                  storeId,
+                  eventType: OUTBOX_EVENT_TYPES.INVOICE_OCR_REQUESTED,
+                  aggregateType: 'UPLOADED_FILE',
+                  aggregateId: created!.id,
+                  payloadJson: {
+                    fileId: created!.id,
+                    uploadedFileId: created!.id,
+                    objectKey,
+                    mimeType: detectedMime,
+                  },
+                });
+              }
 
-            return {
-              ...created!,
-              downloadUrl,
-            };
-          },
-        ),
-      );
+              return {
+                ...created!,
+                downloadUrl: buildDownloadUrl(env, created!.objectKey, created!.mimeType),
+              };
+            },
+          );
+        });
+      } catch (err) {
+        await deleteObjectFromMinio(env, objectKey).catch(() => undefined);
+        throw err;
+      }
+
+      if (outcome.replay) {
+        await deleteObjectFromMinio(env, objectKey).catch(() => undefined);
+      }
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -208,24 +247,60 @@ export async function registerInvoiceRoutes(
         'INVENTORY_CLERK',
       ]);
 
-      const expectedPrefix = `invoices/${orgId}/${body.storeId}/`;
-      if (!body.objectKey.startsWith(expectedPrefix)) {
-        throw new AppError(403, ERROR_CODES.FORBIDDEN, 'Object key does not match org/store scope.');
+      const ext = ALLOWED_EXT_BY_MIME[body.mimeType] ?? 'bin';
+      const expectedKeyRegex = new RegExp(
+        `^invoices/${orgId}/${body.storeId}/[0-9a-f-]{36}\\.${ext}$`,
+      );
+      if (!expectedKeyRegex.test(body.objectKey)) {
+        throw new AppError(403, ERROR_CODES.FORBIDDEN, 'Object key does not match allowed invoice format.');
       }
 
       const head = await headObjectInMinio(env, body.objectKey);
       if (!head.exists) {
         throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Uploaded object not found in storage.');
       }
+      if (head.contentLength !== undefined && head.contentLength <= 0) {
+        throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Uploaded file is empty.');
+      }
       if (head.contentLength !== undefined && head.contentLength > env.MAX_UPLOAD_BYTES) {
         throw new AppError(413, ERROR_CODES.FILE_TOO_LARGE, 'Uploaded file exceeds size limit.');
       }
 
-      const outcome = await db.transaction((tx) =>
-        runWithIdempotencyTx(
+      const objBuf = await getObjectFromMinio(env, body.objectKey, env.MAX_UPLOAD_BYTES);
+      if (objBuf.length === 0) {
+        throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Uploaded file is empty.');
+      }
+      if (objBuf.length > env.MAX_UPLOAD_BYTES) {
+        throw new AppError(413, ERROR_CODES.FILE_TOO_LARGE, 'Uploaded file exceeds size limit.');
+      }
+      const detectedMime = detectAllowedInvoiceMime(objBuf, body.mimeType);
+      if (!detectedMime || detectedMime !== body.mimeType) {
+        throw new AppError(
+          415,
+          ERROR_CODES.UNSUPPORTED_MEDIA_TYPE,
+          'Uploaded object magic bytes do not match declared mimeType.',
+        );
+      }
+      const actualSha256 = crypto.createHash('sha256').update(objBuf).digest('hex');
+      if (actualSha256 !== body.sha256.toLowerCase()) {
+        throw new AppError(
+          400,
+          ERROR_CODES.VALIDATION_ERROR,
+          'Uploaded object SHA-256 checksum mismatch.',
+        );
+      }
+
+      const outcome = await db.transaction(async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.storeId, [
+          'OWNER',
+          'MANAGER',
+          'INVENTORY_CLERK',
+        ]);
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.storeId,
             actorId: request.auth!.userId,
             routeKey: 'POST /api/v1/files/invoices/complete',
             idemKey,
@@ -242,9 +317,9 @@ export async function registerInvoiceRoutes(
                 uploadedBy: request.auth!.userId,
                 purpose: 'PURCHASE_INVOICE',
                 objectKey: body.objectKey,
-                mimeType: body.mimeType,
-                sizeBytes: head.contentLength ?? body.sizeBytes,
-                sha256: body.sha256.toLowerCase(),
+                mimeType: detectedMime,
+                sizeBytes: objBuf.length,
+                sha256: actualSha256,
                 ocrStatus,
               })
               .returning();
@@ -253,30 +328,25 @@ export async function registerInvoiceRoutes(
               await tx.insert(outboxEvents).values({
                 organisationId: orgId,
                 storeId: body.storeId,
-                eventType: 'INVOICE_OCR_REQUESTED',
+                eventType: OUTBOX_EVENT_TYPES.INVOICE_OCR_REQUESTED,
                 aggregateType: 'UPLOADED_FILE',
                 aggregateId: created!.id,
                 payloadJson: {
                   fileId: created!.id,
+                  uploadedFileId: created!.id,
                   objectKey: created!.objectKey,
                   mimeType: created!.mimeType,
                 },
               });
             }
 
-            const downloadUrl = createPresignedS3Url(env, {
-              method: 'GET',
-              objectKey: created!.objectKey,
-              expiresInSec: 300,
-            });
-
             return {
               ...created!,
-              downloadUrl,
+              downloadUrl: buildDownloadUrl(env, created!.objectKey, created!.mimeType),
             };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -284,7 +354,7 @@ export async function registerInvoiceRoutes(
 
   app.get(
     '/files/:fileId',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER', 'INVENTORY_CLERK'])] },
+    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER', 'INVENTORY_CLERK', 'ACCOUNTANT'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { fileId } = z.object({ fileId: UuidSchema }).parse(request.params);
@@ -299,17 +369,13 @@ export async function registerInvoiceRoutes(
         throw new AppError(404, ERROR_CODES.NOT_FOUND, 'File not found.');
       }
 
-      await requireStoreAccess(db, request.auth!, file.storeId, [
-        'OWNER',
-        'MANAGER',
-        'INVENTORY_CLERK',
-      ]);
+      const allowedRoles =
+        file.purpose === 'REPORT_EXPORT'
+          ? (['OWNER', 'MANAGER', 'ACCOUNTANT'] as const)
+          : (['OWNER', 'MANAGER', 'INVENTORY_CLERK'] as const);
+      await requireStoreAccess(db, request.auth!, file.storeId, allowedRoles);
 
-      const downloadUrl = createPresignedS3Url(env, {
-        method: 'GET',
-        objectKey: file.objectKey,
-        expiresInSec: 300,
-      });
+      const downloadUrl = buildDownloadUrl(env, file.objectKey, file.mimeType);
 
       return reply.status(200).send({
         ...file,

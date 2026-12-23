@@ -54,7 +54,7 @@ function minorToRupeesInput(minor: number): string {
 export default function ProductsPage() {
   const { activeStoreId, hasRole } = useAuth();
   const { isOnline } = useSync();
-  const canEdit = hasRole('OWNER', 'MANAGER');
+  const canEdit = hasRole('OWNER');
 
   const [products, setProducts] = useState<ProductDto[]>([]);
   const [categories, setCategories] = useState<CategoryDto[]>([]);

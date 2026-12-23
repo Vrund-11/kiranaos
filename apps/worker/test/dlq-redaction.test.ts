@@ -15,6 +15,9 @@ describe('DLQ recursive secret redaction & persistence', () => {
         items: [{ apiKey: 'ak-secret', sku: 'RICE-1' }],
       },
       dsn: 'postgresql://kirana:supersecret@db:5432/kiranaos',
+      signedUrl: 'https://minio.local/bucket/obj?X-Amz-Signature=deadbeef1234&X-Amz-Credential=minioadmin',
+      MINIO_SECRET_KEY: 'minio-sec',
+      SMTP_PASS: 'smtp-sec',
       authHeader: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig_part_here',
     };
     circular.self = circular;
@@ -22,8 +25,13 @@ describe('DLQ recursive secret redaction & persistence', () => {
     const redacted = redactSecrets(circular) as Record<string, unknown>;
     expect(redacted.ok).toBe('keep-me');
     expect(redacted.password).toBe('[REDACTED]');
+    expect(redacted.MINIO_SECRET_KEY).toBe('[REDACTED]');
+    expect(redacted.SMTP_PASS).toBe('[REDACTED]');
     expect(redacted.self).toBe('[CIRCULAR]');
     expect(redacted.dsn).toBe('postgresql://kirana:[REDACTED]@db:5432/kiranaos');
+    expect(redacted.signedUrl).toBe(
+      'https://minio.local/bucket/obj?X-Amz-Signature=[REDACTED]&X-Amz-Credential=[REDACTED]',
+    );
     expect(redacted.authHeader).toBe('Bearer [REDACTED]');
 
     const nested = redacted.nested as Record<string, unknown>;
@@ -66,6 +74,8 @@ describe('DLQ recursive secret redaction & persistence', () => {
 
     const notifInsert = queries.find((q) => q.sql.includes('INSERT INTO notifications'));
     expect(notifInsert).toBeDefined();
+    expect(String(notifInsert?.values?.[4])).not.toContain('myredispass');
+    expect(String(notifInsert?.values?.[4])).toContain('Check worker logs for details');
   });
 
   it('falls back cleanly to notifications when dead_letter_jobs table is absent', async () => {

@@ -34,6 +34,16 @@ function ConflictCard({
 }) {
   const conflict = cmd.conflict;
   const availableQty = extractConflictAvailableQty(conflict);
+  const isCreditConflict = conflict?.code === 'CREDIT_LIMIT_EXCEEDED';
+  const isStockConflict = !isCreditConflict && conflict?.code === 'INSUFFICIENT_STOCK';
+  const canAdjustQty =
+    canOverride &&
+    isStockConflict &&
+    Boolean(conflict?.suggestedResolutions.includes('ADJUST_QTY'));
+  const canPartial =
+    canOverride &&
+    !isCreditConflict &&
+    Boolean(conflict?.suggestedResolutions.includes('PARTIAL'));
   const rawItems = Array.isArray(cmd.payload.items)
     ? (cmd.payload.items as Array<{
         productId: string;
@@ -165,7 +175,7 @@ function ConflictCard({
         </div>
       )}
 
-      {rawItems.length > 0 && (
+      {canAdjustQty && rawItems.length > 0 && (
         <div className="rounded-lg border border-[#334155] bg-[#0F172A] p-3 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label
@@ -221,7 +231,7 @@ function ConflictCard({
       )}
 
       <div className="flex flex-wrap gap-2 pt-1">
-        {conflict?.suggestedResolutions.includes('PARTIAL') && (
+        {canPartial && (
           <button
             type="button"
             disabled={submitting}
@@ -242,35 +252,37 @@ function ConflictCard({
           Retry
         </button>
 
-        <button
-          type="button"
-          disabled={submitting}
-          onClick={() =>
-            conflict ? void handleAction('VOID') : void handleLocalDiscard()
-          }
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-200 hover:bg-red-950/70 disabled:opacity-50"
-        >
-          <Trash2 className="h-3.5 w-3.5" />
-          Discard
-        </button>
-
         {canOverride ? (
-          <button
-            type="button"
-            disabled={submitting}
-            onClick={() => void handleAction('OVERRIDE')}
-            className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-950/40 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-950/70 disabled:opacity-50"
-          >
-            <ShieldAlert className="h-3.5 w-3.5" />
-            Supervisor Override
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() =>
+                conflict ? void handleAction('VOID') : void handleLocalDiscard()
+              }
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs font-semibold text-red-200 hover:bg-red-950/70 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Void / Discard
+            </button>
+
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void handleAction('OVERRIDE')}
+              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-950/40 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-950/70 disabled:opacity-50"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" />
+              Supervisor Override
+            </button>
+          </>
         ) : (
           <span
-            title="Only Manager or Owner can perform supervisor override"
+            title="Only Manager or Owner can resolve server conflicts"
             className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#0F172A] px-3 py-2 text-xs text-[#64748B]"
           >
             <ShieldAlert className="h-3.5 w-3.5" />
-            Override (Manager/Owner only)
+            Resolution requires Manager/Owner
           </span>
         )}
       </div>

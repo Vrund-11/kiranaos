@@ -1,3 +1,4 @@
+import { OUTBOX_EVENT_TYPES } from '@kiranaos/contracts';
 import { Queue, Worker, type ConnectionOptions, type Job } from 'bullmq';
 import type { Logger } from 'pino';
 import type { WorkerConfig } from './config.js';
@@ -44,6 +45,17 @@ export const QUEUE_CONFIGS: Record<QueueName, QueueRuntimeConfig> = {
 };
 
 const EVENT_QUEUE_MAP: Record<string, QueueName[]> = {
+  [OUTBOX_EVENT_TYPES.SALE_COMPLETED]: ['inventory-alerts', 'reports'],
+  [OUTBOX_EVENT_TYPES.SALE_VOIDED]: ['inventory-alerts', 'reports'],
+  [OUTBOX_EVENT_TYPES.CREDIT_REPAYMENT_RECORDED]: ['reports'],
+  [OUTBOX_EVENT_TYPES.STOCK_ADJUSTED]: ['inventory-alerts'],
+  [OUTBOX_EVENT_TYPES.RECONCILIATION_REPAIRED]: ['inventory-alerts'],
+  [OUTBOX_EVENT_TYPES.TRANSFER_DISPATCHED]: ['inventory-alerts'],
+  [OUTBOX_EVENT_TYPES.TRANSFER_RECEIVED]: ['inventory-alerts'],
+  [OUTBOX_EVENT_TYPES.PURCHASE_RECEIVED]: ['inventory-alerts'],
+  [OUTBOX_EVENT_TYPES.INVOICE_OCR_REQUESTED]: ['invoice-processing'],
+  [OUTBOX_EVENT_TYPES.REPORT_EXPORT_REQUESTED]: ['exports'],
+  [OUTBOX_EVENT_TYPES.SYNC_CONFLICT_RESOLVED]: ['sync'],
   'sale.committed': ['inventory-alerts', 'reports'],
   'sale.voided': ['inventory-alerts', 'reports'],
   'stock.adjusted': ['inventory-alerts'],
@@ -177,7 +189,10 @@ export function createBullMqWorkers(
     sync: (job) =>
       handleSync({ db: deps.db, logger: deps.logger }, job.data as SyncJobPayload),
     exports: (job) =>
-      handleExports({ db: deps.db, logger: deps.logger }, job.data as ExportsJobPayload),
+      handleExports(
+        { db: deps.db, logger: deps.logger, env: deps.config.env },
+        job.data as ExportsJobPayload,
+      ),
     cleanup: (job) =>
       handleCleanup({ db: deps.db, logger: deps.logger }, (job.data ?? {}) as CleanupJobPayload),
   };

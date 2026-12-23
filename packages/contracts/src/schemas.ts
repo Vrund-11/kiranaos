@@ -26,16 +26,16 @@ export const CurrencyCodeSchema = z.string().regex(/^[A-Z]{3}$/);
 export const SlugSchema = z.string().regex(/^[a-z0-9-]+$/).min(2).max(80);
 export const DeviceIdSchema = z.string().regex(/^[a-z0-9_]{3,40}$/);
 export const CommandIdSchema = z.string().regex(/^[a-z0-9_]{3,40}-\d{10}$/);
-export const DecimalQuantitySchema = z.string().regex(/^\d+(\.\d{1,4})?$/);
+export const DecimalQuantitySchema = z.string().regex(/^\d{1,12}(\.\d{1,4})?$/);
 export const PositiveQuantitySchema = DecimalQuantitySchema.refine(
   (v) => Number(v) > 0,
   'Quantity must be greater than zero',
 );
 export const FactorToBaseSchema = z
   .string()
-  .regex(/^\d+(\.\d{1,6})?$/)
+  .regex(/^\d{1,10}(\.\d{1,6})?$/)
   .refine((v) => Number(v) > 0, 'Factor must be greater than zero');
-export const NonNegativeMinorSchema = z.number().int().nonnegative();
+export const NonNegativeMinorSchema = z.number().int().nonnegative().max(1_000_000_000_000);
 export const TaxRateBpsSchema = z.number().int().min(0).max(10_000);
 export const IsoDateSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 export const IsoDateTimeSchema = z.string().datetime({ offset: true });
@@ -130,9 +130,9 @@ export const DeviceRegistrationRequestSchema = z.object({
 });
 
 export const AcceptInvitationRequestSchema = z.object({
-  membershipId: UuidSchema,
+  inviteToken: z.string().min(32).max(128),
   fullName: z.string().trim().min(2).max(120).optional(),
-  password: z.string().min(10).max(128),
+  password: z.string().min(10).max(128).optional(),
 });
 
 // --- Stores & Staff ---
@@ -170,12 +170,30 @@ export const UpdateOrganisationSchema = z.object({
   businessHoursJson: z.record(z.unknown()).optional(),
 });
 
-export const CreateStaffInviteSchema = z.object({
-  email: z.string().trim().email().max(254),
-  fullName: z.string().trim().min(2).max(120),
-  role: z.enum(ROLE_ENUM),
-  storeId: UuidSchema.nullable().default(null),
-});
+export const CreateStaffInviteSchema = z
+  .object({
+    email: z.string().trim().email().max(254),
+    fullName: z.string().trim().min(2).max(120),
+    role: z.enum(ROLE_ENUM),
+    storeId: UuidSchema.nullable().default(null),
+  })
+  .superRefine((data, ctx) => {
+    const isOrgWideRole = data.role === 'OWNER' || data.role === 'ACCOUNTANT';
+    if (isOrgWideRole && data.storeId !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['storeId'],
+        message: `${data.role} membership must have storeId = null`,
+      });
+    }
+    if (!isOrgWideRole && data.storeId === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['storeId'],
+        message: `${data.role} membership requires a storeId`,
+      });
+    }
+  });
 
 export const UpdateStaffMembershipSchema = z.object({
   role: z.enum(ROLE_ENUM).optional(),
@@ -296,7 +314,7 @@ export const CreateStockAdjustmentSchema = z.object({
         batchId: UuidSchema.nullable().optional(),
         quantityDelta: z
           .string()
-          .regex(/^-?\d+(\.\d{1,4})?$/)
+          .regex(/^-?\d{1,12}(\.\d{1,4})?$/)
           .refine((v) => Number(v) !== 0, 'quantityDelta cannot be zero'),
         countedQuantity: DecimalQuantitySchema.optional(),
       }),

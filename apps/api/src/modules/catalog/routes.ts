@@ -82,7 +82,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/categories',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const body = CreateCategorySchema.parse(request.body);
@@ -124,7 +124,7 @@ export async function registerCatalogRoutes(
 
   app.patch(
     '/categories/:categoryId',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { categoryId } = z.object({ categoryId: UuidSchema }).parse(request.params);
@@ -214,7 +214,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/suppliers',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const body = CreateSupplierSchema.parse(request.body);
@@ -235,7 +235,7 @@ export async function registerCatalogRoutes(
 
   app.patch(
     '/suppliers/:supplierId',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { supplierId } = z.object({ supplierId: UuidSchema }).parse(request.params);
@@ -333,24 +333,72 @@ export async function registerCatalogRoutes(
 
       const page = buildCursorPage(rows, query.limit, (r) => ({ t: r.updatedAt, id: r.id }));
 
-      if (query.storeId && page.data.length > 0) {
+      if (page.data.length > 0) {
         const productIds = page.data.map((p) => p.id);
-        const balances = await db
-          .select()
-          .from(stockBalances)
-          .where(
-            and(
-              eq(stockBalances.organisationId, orgId),
-              eq(stockBalances.storeId, query.storeId),
-              inArray(stockBalances.productId, productIds),
+        const categoryIds = Array.from(
+          new Set(page.data.map((p) => p.categoryId).filter((id): id is string => id !== null)),
+        );
+
+        const [catRows, unitRows, balanceRows] = await Promise.all([
+          categoryIds.length > 0
+            ? db
+                .select({ id: categories.id, name: categories.name })
+                .from(categories)
+                .where(
+                  and(
+                    eq(categories.organisationId, orgId),
+                    inArray(categories.id, categoryIds),
+                  ),
+                )
+            : Promise.resolve([]),
+          db
+            .select()
+            .from(unitConversions)
+            .where(
+              and(
+                eq(unitConversions.organisationId, orgId),
+                inArray(unitConversions.productId, productIds),
+              ),
             ),
-          );
-        const balMap = new Map(balances.map((b) => [b.productId, b]));
+          query.storeId
+            ? db
+                .select()
+                .from(stockBalances)
+                .where(
+                  and(
+                    eq(stockBalances.organisationId, orgId),
+                    eq(stockBalances.storeId, query.storeId),
+                    inArray(stockBalances.productId, productIds),
+                  ),
+                )
+            : Promise.resolve([]),
+        ]);
+
+        const catMap = new Map(catRows.map((c) => [c.id, c.name]));
+        const unitMap = new Map<string, (typeof unitConversions.$inferSelect)[]>();
+        for (const u of unitRows) {
+          const list = unitMap.get(u.productId) ?? [];
+          list.push(u);
+          unitMap.set(u.productId, list);
+        }
+        const balMap = new Map(balanceRows.map((b) => [b.productId, b]));
+
         return reply.status(200).send({
-          data: page.data.map((p) => ({
-            ...p,
-            stockBalance: balMap.get(p.id) ?? null,
-          })),
+          data: page.data.map((p) => {
+            const bal = balMap.get(p.id) ?? null;
+            return {
+              ...p,
+              categoryName: p.categoryId ? (catMap.get(p.categoryId) ?? null) : null,
+              unitConversions: unitMap.get(p.id) ?? [],
+              ...(query.storeId
+                ? {
+                    stockBalance: bal,
+                    quantityOnHand: bal?.quantityOnHand ?? '0.0000',
+                    quantityReserved: bal?.quantityReserved ?? '0.0000',
+                  }
+                : {}),
+            };
+          }),
           page: page.page,
         });
       }
@@ -440,6 +488,7 @@ export async function registerCatalogRoutes(
       return reply.status(200).send({
         ...product,
         units,
+        unitConversions: units,
         suppliers: linkedSuppliers,
         ...(storeId ? { stockBalance } : {}),
       });
@@ -448,7 +497,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/products',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const idemKey = extractIdempotencyKey(request, { required: false });
@@ -476,6 +525,7 @@ export async function registerCatalogRoutes(
           tx,
           {
             organisationId: orgId,
+            storeId: null,
             actorId: request.auth!.userId,
             routeKey: 'POST /api/v1/products',
             idemKey,
@@ -517,6 +567,23 @@ export async function registerCatalogRoutes(
       const orgId = request.auth!.orgId!;
       const { productId } = z.object({ productId: UuidSchema }).parse(request.params);
       const body = UpdateProductSchema.parse(request.body);
+
+      const isOrgWideOwner = request.auth!.roleScopes.some(
+        (s) => s.role === 'OWNER' && s.storeId === null,
+      );
+      if (
+        !isOrgWideOwner &&
+        (body.costPriceMinor !== undefined ||
+          body.sellingPriceMinor !== undefined ||
+          body.taxRateBps !== undefined ||
+          body.active !== undefined)
+      ) {
+        throw new AppError(
+          403,
+          ERROR_CODES.FORBIDDEN,
+          'Only OWNER can modify org-wide product pricing, tax rate, or active status.',
+        );
+      }
 
       if (body.categoryId) {
         const [cat] = await db
@@ -598,7 +665,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/products/:productId/units',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { productId } = z.object({ productId: UuidSchema }).parse(request.params);
@@ -646,7 +713,7 @@ export async function registerCatalogRoutes(
 
   app.delete(
     '/products/:productId/units/:unitId',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { productId, unitId } = z
@@ -673,7 +740,7 @@ export async function registerCatalogRoutes(
 
   app.post(
     '/products/:productId/suppliers',
-    { preHandler: [authenticate, requireRole(['OWNER', 'MANAGER'])] },
+    { preHandler: [authenticate, requireRole(['OWNER'])] },
     async (request, reply) => {
       const orgId = request.auth!.orgId!;
       const { productId } = z.object({ productId: UuidSchema }).parse(request.params);
@@ -784,13 +851,13 @@ export async function registerCatalogRoutes(
       const orgId = request.auth!.orgId!;
       const body = CreateCustomerSchema.parse(request.body);
       const canSetCreditLimit = request.auth!.roleScopes.some(
-        (s) => s.role === 'OWNER' || s.role === 'MANAGER',
+        (s) => s.role === 'OWNER' && s.storeId === null,
       );
       if (body.creditLimitMinor > 0 && !canSetCreditLimit) {
         throw new AppError(
           403,
           ERROR_CODES.FORBIDDEN,
-          'Only OWNER or MANAGER can set customer creditLimitMinor.',
+          'Only OWNER can set customer creditLimitMinor.',
         );
       }
 
@@ -817,6 +884,16 @@ export async function registerCatalogRoutes(
       const orgId = request.auth!.orgId!;
       const { customerId } = z.object({ customerId: UuidSchema }).parse(request.params);
       const body = UpdateCustomerSchema.parse(request.body);
+      const isOrgWideOwner = request.auth!.roleScopes.some(
+        (s) => s.role === 'OWNER' && s.storeId === null,
+      );
+      if (!isOrgWideOwner && (body.creditLimitMinor !== undefined || body.active !== undefined)) {
+        throw new AppError(
+          403,
+          ERROR_CODES.FORBIDDEN,
+          'Only OWNER can modify customer creditLimitMinor or active status.',
+        );
+      }
 
       const [updated] = await db
         .update(customers)

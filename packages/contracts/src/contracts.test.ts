@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  CreateStaffInviteSchema,
+  DecimalQuantitySchema,
   ERROR_CODES,
   LoginRequestSchema,
+  NonNegativeMinorSchema,
+  OUTBOX_EVENT_TYPES,
   ROLE_ENUM,
   SYNC_OUTCOME_ENUM,
   SyncCommandsBatchSchema,
@@ -131,5 +135,25 @@ describe('@kiranaos/contracts', () => {
       ],
     });
     expect(batch.commands).toHaveLength(1);
+    expect(Object.keys(OUTBOX_EVENT_TYPES)).toHaveLength(11);
+
+    expect(() => DecimalQuantitySchema.parse('1'.repeat(20))).toThrow();
+    expect(() => NonNegativeMinorSchema.parse(1_000_000_000_001)).toThrow();
+    expect(() =>
+      CreateStaffInviteSchema.parse({
+        email: 'mgr@example.com',
+        fullName: 'Mgr',
+        role: 'MANAGER',
+        storeId: null,
+      }),
+    ).toThrow();
+    expect(() =>
+      CreateStaffInviteSchema.parse({
+        email: 'own@example.com',
+        fullName: 'Owner',
+        role: 'OWNER',
+        storeId: '11111111-1111-4111-8111-111111111111',
+      }),
+    ).toThrow();
   });
 });

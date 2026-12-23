@@ -4,6 +4,7 @@ import {
   CreatePurchaseOrderSchema,
   ERROR_CODES,
   formatScaled4,
+  OUTBOX_EVENT_TYPES,
   parseQuantity4,
   PurchaseQuerySchema,
   ReceivePurchaseSchema,
@@ -101,9 +102,101 @@ export async function registerPurchaseRoutes(
         .orderBy(desc(purchaseOrders.createdAt), desc(purchaseOrders.id))
         .limit(query.limit + 1);
 
-      return reply.status(200).send(
-        buildCursorPage(rows, query.limit, (r) => ({ t: r.createdAt, id: r.id })),
-      );
+      const page = buildCursorPage(rows, query.limit, (r) => ({ t: r.createdAt, id: r.id }));
+      if (page.data.length === 0) {
+        return reply.status(200).send(page);
+      }
+
+      const poIds = page.data.map((p) => p.id);
+      const supplierIds = Array.from(new Set(page.data.map((p) => p.supplierId)));
+
+      const [supplierRows, itemRows, receiptRows] = await Promise.all([
+        db
+          .select({ id: suppliers.id, name: suppliers.name })
+          .from(suppliers)
+          .where(and(eq(suppliers.organisationId, orgId), inArray(suppliers.id, supplierIds))),
+        db
+          .select({
+            id: purchaseOrderItems.id,
+            purchaseOrderId: purchaseOrderItems.purchaseOrderId,
+            productId: purchaseOrderItems.productId,
+            productName: products.name,
+            inputUnit: purchaseOrderItems.inputUnit,
+            inputQuantity: purchaseOrderItems.inputQuantity,
+            orderedQtyBase: purchaseOrderItems.orderedQtyBase,
+            receivedQtyBase: purchaseOrderItems.receivedQtyBase,
+            unitCostMinor: purchaseOrderItems.unitCostMinor,
+            taxRateBps: purchaseOrderItems.taxRateBps,
+          })
+          .from(purchaseOrderItems)
+          .innerJoin(
+            products,
+            and(
+              eq(products.organisationId, purchaseOrderItems.organisationId),
+              eq(products.id, purchaseOrderItems.productId),
+            ),
+          )
+          .where(
+            and(
+              eq(purchaseOrderItems.organisationId, orgId),
+              inArray(purchaseOrderItems.purchaseOrderId, poIds),
+            ),
+          ),
+        db
+          .select({
+            id: purchaseReceipts.id,
+            purchaseOrderId: purchaseReceipts.purchaseOrderId,
+            invoiceNumber: purchaseReceipts.invoiceNumber,
+            invoiceFileId: purchaseReceipts.invoiceFileId,
+            totalAmountMinor: purchaseReceipts.totalAmountMinor,
+            receivedAt: purchaseReceipts.receivedAt,
+          })
+          .from(purchaseReceipts)
+          .where(
+            and(
+              eq(purchaseReceipts.organisationId, orgId),
+              inArray(purchaseReceipts.purchaseOrderId, poIds),
+            ),
+          )
+          .orderBy(desc(purchaseReceipts.receivedAt)),
+      ]);
+
+      const supMap = new Map(supplierRows.map((s) => [s.id, s.name]));
+      const itemsByPo = new Map<string, Array<Record<string, unknown>>>();
+      for (const it of itemRows) {
+        const orderedBaseNum = Number(it.orderedQtyBase);
+        const inputNum = Number(it.inputQuantity);
+        const recvBaseNum = Number(it.receivedQtyBase);
+        const receivedQuantity =
+          orderedBaseNum > 0
+            ? ((recvBaseNum * inputNum) / orderedBaseNum).toFixed(4)
+            : it.receivedQtyBase;
+        const list = itemsByPo.get(it.purchaseOrderId) ?? [];
+        list.push({
+          ...it,
+          receivedQuantity,
+        });
+        itemsByPo.set(it.purchaseOrderId, list);
+      }
+
+      const receiptsByPo = new Map<string, typeof receiptRows>();
+      for (const rec of receiptRows) {
+        if (!rec.purchaseOrderId) continue;
+        const list = receiptsByPo.get(rec.purchaseOrderId) ?? [];
+        list.push(rec);
+        receiptsByPo.set(rec.purchaseOrderId, list);
+      }
+
+      return reply.status(200).send({
+        data: page.data.map((po) => ({
+          ...po,
+          supplierName: supMap.get(po.supplierId) ?? null,
+          totalAmountMinor: po.expectedTotalMinor,
+          items: itemsByPo.get(po.id) ?? [],
+          receipts: receiptsByPo.get(po.id) ?? [],
+        })),
+        page: page.page,
+      });
     },
   );
 
@@ -131,9 +224,33 @@ export async function registerPurchaseRoutes(
         'ACCOUNTANT',
       ]);
 
+      const [supRow] = await db
+        .select({ name: suppliers.name })
+        .from(suppliers)
+        .where(and(eq(suppliers.organisationId, orgId), eq(suppliers.id, po.supplierId)))
+        .limit(1);
+
       const items = await db
-        .select()
+        .select({
+          id: purchaseOrderItems.id,
+          purchaseOrderId: purchaseOrderItems.purchaseOrderId,
+          productId: purchaseOrderItems.productId,
+          productName: products.name,
+          inputUnit: purchaseOrderItems.inputUnit,
+          inputQuantity: purchaseOrderItems.inputQuantity,
+          orderedQtyBase: purchaseOrderItems.orderedQtyBase,
+          receivedQtyBase: purchaseOrderItems.receivedQtyBase,
+          unitCostMinor: purchaseOrderItems.unitCostMinor,
+          taxRateBps: purchaseOrderItems.taxRateBps,
+        })
         .from(purchaseOrderItems)
+        .innerJoin(
+          products,
+          and(
+            eq(products.organisationId, purchaseOrderItems.organisationId),
+            eq(products.id, purchaseOrderItems.productId),
+          ),
+        )
         .where(
           and(
             eq(purchaseOrderItems.organisationId, orgId),
@@ -154,7 +271,15 @@ export async function registerPurchaseRoutes(
 
       return reply.status(200).send({
         ...po,
-        items,
+        supplierName: supRow?.name ?? null,
+        totalAmountMinor: po.expectedTotalMinor,
+        items: items.map((it) => ({
+          ...it,
+          receivedQuantity:
+            Number(it.orderedQtyBase) > 0
+              ? ((Number(it.receivedQtyBase) * Number(it.inputQuantity)) / Number(it.orderedQtyBase)).toFixed(4)
+              : it.receivedQtyBase,
+        })),
         receipts,
       });
     },
@@ -167,13 +292,13 @@ export async function registerPurchaseRoutes(
       const orgId = request.auth!.orgId!;
       const idemKey = extractIdempotencyKey(request, { required: false });
       const body = CreatePurchaseOrderSchema.parse(request.body);
-      await requireStoreAccess(db, request.auth!, body.storeId, ['OWNER', 'MANAGER']);
-
-      const outcome = await db.transaction((tx) =>
-        runWithIdempotencyTx(
+      const outcome = await db.transaction(async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.storeId, ['OWNER', 'MANAGER']);
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.storeId,
             actorId: request.auth!.userId,
             routeKey: 'POST /api/v1/purchases',
             idemKey,
@@ -290,8 +415,8 @@ export async function registerPurchaseRoutes(
               items: createdItems,
             };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -305,17 +430,17 @@ export async function registerPurchaseRoutes(
       const { purchaseId } = z.object({ purchaseId: UuidSchema }).parse(request.params);
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = ReceivePurchaseSchema.parse(request.body);
-      await requireStoreAccess(db, request.auth!, body.storeId, [
-        'OWNER',
-        'MANAGER',
-        'INVENTORY_CLERK',
-      ]);
-
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.storeId, [
+          'OWNER',
+          'MANAGER',
+          'INVENTORY_CLERK',
+        ]);
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.storeId,
             actorId: request.auth!.userId,
             routeKey: `POST /api/v1/purchases/${purchaseId}/receive`,
             idemKey,
@@ -356,7 +481,7 @@ export async function registerPurchaseRoutes(
 
             if (body.invoiceFileId) {
               const [file] = await tx
-                .select({ id: uploadedFiles.id })
+                .select({ id: uploadedFiles.id, storeId: uploadedFiles.storeId })
                 .from(uploadedFiles)
                 .where(
                   and(
@@ -367,6 +492,13 @@ export async function registerPurchaseRoutes(
                 .limit(1);
               if (!file) {
                 throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Invoice file not found.');
+              }
+              if (file.storeId !== po.storeId) {
+                throw new AppError(
+                  400,
+                  ERROR_CODES.VALIDATION_ERROR,
+                  'Invoice file storeId does not match purchase order store.',
+                );
               }
             }
 
@@ -616,7 +748,7 @@ export async function registerPurchaseRoutes(
             await tx.insert(outboxEvents).values({
               organisationId: orgId,
               storeId: po.storeId,
-              eventType: 'PURCHASE_RECEIVED',
+              eventType: OUTBOX_EVENT_TYPES.PURCHASE_RECEIVED,
               aggregateType: 'PURCHASE_RECEIPT',
               aggregateId: receipt!.id,
               payloadJson: {
@@ -638,8 +770,8 @@ export async function registerPurchaseRoutes(
               batchesCreated,
             };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -664,7 +796,7 @@ export async function registerPurchaseRoutes(
           throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Purchase order not found.');
         }
 
-        await requireStoreAccess(db, request.auth!, po.storeId, ['OWNER', 'MANAGER']);
+        await requireStoreAccess(tx, request.auth!, po.storeId, ['OWNER', 'MANAGER']);
 
         if (po.status !== 'DRAFT' && po.status !== 'ORDERED') {
           throw new AppError(

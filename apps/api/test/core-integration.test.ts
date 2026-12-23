@@ -964,4 +964,138 @@ describe.skipIf(!dbAvailable)('KiranaOS Core API integration & concurrency suite
     expect(badMime.statusCode).toBe(415);
     expect(badMime.json().error.code).toBe(ERROR_CODES.UNSUPPORTED_MEDIA_TYPE);
   });
+
+  it('enforces org-wide RBAC vs store-scoped manager, blocks RECONCILIATION_REPAIR abuse, and hardens conflict resolve', async () => {
+    const ownerToken = await loginToken('owner@lakshmi.example');
+    const managerToken = await loginToken('manager@lakshmi.example');
+    const cashierToken = await loginToken('cashier@lakshmi.example');
+
+    // Store-scoped MANAGER cannot mutate org-wide categories, suppliers, products, or customer credit limits
+    const mgrCat = await app.inject({
+      method: 'POST',
+      url: '/api/v1/categories',
+      headers: { authorization: `Bearer ${managerToken}` },
+      payload: { name: 'Blocked Category' },
+    });
+    expect(mgrCat.statusCode).toBe(403);
+
+    const mgrProd = await app.inject({
+      method: 'POST',
+      url: '/api/v1/products',
+      headers: { authorization: `Bearer ${managerToken}` },
+      payload: {
+        name: 'Blocked Prod',
+        sku: `BLK-${crypto.randomBytes(3).toString('hex')}`,
+        baseUnit: 'pcs',
+        costPriceMinor: 100,
+        sellingPriceMinor: 200,
+      },
+    });
+    expect(mgrProd.statusCode).toBe(403);
+
+    const mgrPricePatch = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/products/${SEED.products.rice}`,
+      headers: { authorization: `Bearer ${managerToken}` },
+      payload: { sellingPriceMinor: 9999 },
+    });
+    expect(mgrPricePatch.statusCode).toBe(403);
+
+    const mgrCredit = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/customers/${SEED.customers.ramesh}`,
+      headers: { authorization: `Bearer ${managerToken}` },
+      payload: { creditLimitMinor: 9_999_999 },
+    });
+    expect(mgrCredit.statusCode).toBe(403);
+
+    // Reject RECONCILIATION_REPAIR on /stock-adjustments and CREATE_STOCK_ADJUSTMENT sync
+    const badAdj = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stock-adjustments',
+      headers: {
+        authorization: `Bearer ${ownerToken}`,
+        'idempotency-key': `bad-adj-${crypto.randomUUID()}`,
+      },
+      payload: {
+        storeId: SEED.stores.mainBazaar,
+        reasonCode: 'RECONCILIATION_REPAIR',
+        items: [{ productId: SEED.products.rice, quantityDelta: '1' }],
+      },
+    });
+    expect(badAdj.statusCode).toBe(403);
+
+    // Conflict resolution is OWNER/MANAGER only and validates adjustedItems
+    const prod = await createProduct(ownerToken, { sellingPriceMinor: 1000 });
+    await receiveStock(ownerToken, SEED.stores.mainBazaar, prod.id, [
+      { quantity: '2', batchNumber: `CONF-${crypto.randomBytes(2).toString('hex')}`, unitCostMinor: 500 },
+    ]);
+
+    const devId = `dev_c_${crypto.randomBytes(3).toString('hex')}`;
+    const cmdId = formatCommandId(devId, 1);
+    const conflictPush = await app.inject({
+      method: 'POST',
+      url: '/api/v1/sync/commands',
+      headers: { authorization: `Bearer ${cashierToken}` },
+      payload: {
+        deviceId: devId,
+        storeId: SEED.stores.mainBazaar,
+        commands: [
+          {
+            commandId: cmdId,
+            deviceSeq: 1,
+            type: 'CREATE_SALE',
+            clientCreatedAt: new Date().toISOString(),
+            payload: {
+              paymentMethod: 'CASH',
+              items: [{ productId: prod.id, inputUnit: 'pcs', inputQuantity: '4' }],
+            },
+          },
+        ],
+      },
+    });
+    expect(conflictPush.statusCode).toBe(200);
+    expect(conflictPush.json().results[0].status).toBe('CONFLICT');
+
+    // Cashier blocked from resolving conflict
+    const cashierResolve = await app.inject({
+      method: 'POST',
+      url: `/api/v1/sync/conflicts/${cmdId}/resolve`,
+      headers: {
+        authorization: `Bearer ${cashierToken}`,
+        'idempotency-key': `res-cash-${crypto.randomUUID()}`,
+      },
+      payload: { action: 'PARTIAL' },
+    });
+    expect(cashierResolve.statusCode).toBe(403);
+
+    // Manager cannot inflate adjustedItems beyond original quantity
+    const inflateResolve = await app.inject({
+      method: 'POST',
+      url: `/api/v1/sync/conflicts/${cmdId}/resolve`,
+      headers: {
+        authorization: `Bearer ${managerToken}`,
+        'idempotency-key': `res-inf-${crypto.randomUUID()}`,
+      },
+      payload: {
+        action: 'ADJUST_QTY',
+        adjustedItems: [{ productId: prod.id, inputUnit: 'pcs', inputQuantity: '5' }],
+      },
+    });
+    expect(inflateResolve.statusCode).toBe(400);
+
+    // Manager PARTIAL resolves with remaining 2 pcs
+    const partialResolve = await app.inject({
+      method: 'POST',
+      url: `/api/v1/sync/conflicts/${cmdId}/resolve`,
+      headers: {
+        authorization: `Bearer ${managerToken}`,
+        'idempotency-key': `res-ok-${crypto.randomUUID()}`,
+      },
+      payload: { action: 'PARTIAL' },
+    });
+    expect(partialResolve.statusCode).toBe(200);
+    expect(partialResolve.json().status).toBe('RESOLVED');
+    expect(partialResolve.json().result.totalAmountMinor).toBe(2000);
+  });
 });

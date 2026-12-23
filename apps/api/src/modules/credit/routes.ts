@@ -5,7 +5,7 @@ import {
   ERROR_CODES,
   UuidSchema,
 } from '@kiranaos/contracts';
-import { and, desc, eq, isNull, lt, or } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, lt, or } from 'drizzle-orm';
 import { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { type Database } from '../../db/client.js';
@@ -62,6 +62,21 @@ export async function registerCreditRoutes(
         eq(creditEntries.customerId, customer.id),
       ];
 
+      const hasOrgWide = request.auth!.roleScopes.some((s) => s.storeId === null);
+      if (!hasOrgWide) {
+        const allowedStores = request.auth!.roleScopes
+          .map((s) => s.storeId)
+          .filter((id): id is string => id !== null);
+        if (allowedStores.length === 0) {
+          return reply.status(200).send({
+            customer,
+            data: [],
+            page: { nextCursor: null, hasMore: false },
+          });
+        }
+        conditions.push(inArray(creditEntries.storeId, allowedStores));
+      }
+
       if (query.cursor) {
         const cur = decodeCursor(query.cursor);
         const curDate = new Date(cur.t);
@@ -80,7 +95,12 @@ export async function registerCreditRoutes(
         .orderBy(desc(creditEntries.createdAt), desc(creditEntries.id))
         .limit(query.limit + 1);
 
-      const page = buildCursorPage(rows, query.limit, (r) => ({ t: r.createdAt, id: r.id }));
+      const mappedRows = rows.map((r) => ({
+        ...r,
+        entryType: r.type,
+        referenceNote: r.notes,
+      }));
+      const page = buildCursorPage(mappedRows, query.limit, (r) => ({ t: r.createdAt, id: r.id }));
       return reply.status(200).send({
         customer,
         ...page,
@@ -97,17 +117,17 @@ export async function registerCreditRoutes(
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = CreateCreditPaymentSchema.parse(request.body);
 
-      await requireStoreAccess(db, request.auth!, body.storeId, [
-        'OWNER',
-        'MANAGER',
-        'ACCOUNTANT',
-      ]);
-
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.storeId, [
+          'OWNER',
+          'MANAGER',
+          'ACCOUNTANT',
+        ]);
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.storeId,
             actorId: request.auth!.userId,
             routeKey: `POST /api/v1/customers/${customerId}/payments`,
             idemKey,
@@ -124,8 +144,8 @@ export async function registerCreditRoutes(
               method: body.method,
               referenceNote: body.referenceNote ?? null,
             }),
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },

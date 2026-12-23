@@ -6,6 +6,7 @@ import {
   ERROR_CODES,
   formatScaled4,
   InventoryLedgerQuerySchema,
+  OUTBOX_EVENT_TYPES,
   parseQuantity4,
   ReceiveStockTransferSchema,
   ReconciliationRepairSchema,
@@ -96,13 +97,16 @@ export async function registerInventoryRoutes(
       const rows = await db
         .select({
           id: stockBalances.id,
+          storeId: stockBalances.storeId,
           productId: products.id,
+          productName: products.name,
           name: products.name,
           sku: products.sku,
           baseUnit: products.baseUnit,
           reorderLevel: products.reorderLevel,
           quantityOnHand: stockBalances.quantityOnHand,
           quantityReserved: stockBalances.quantityReserved,
+          version: stockBalances.version,
           updatedAt: stockBalances.updatedAt,
         })
         .from(stockBalances)
@@ -225,8 +229,40 @@ export async function registerInventoryRoutes(
       }
 
       const rows = await db
-        .select()
+        .select({
+          id: inventoryLedger.id,
+          organisationId: inventoryLedger.organisationId,
+          storeId: inventoryLedger.storeId,
+          productId: inventoryLedger.productId,
+          productName: products.name,
+          sku: products.sku,
+          batchId: inventoryLedger.batchId,
+          batchNumber: productBatches.batchNumber,
+          eventType: inventoryLedger.eventType,
+          quantityDelta: inventoryLedger.quantityDelta,
+          unitCostMinor: inventoryLedger.unitCostMinor,
+          referenceType: inventoryLedger.referenceType,
+          referenceId: inventoryLedger.referenceId,
+          actorId: inventoryLedger.actorId,
+          commandId: inventoryLedger.commandId,
+          reason: inventoryLedger.reason,
+          createdAt: inventoryLedger.createdAt,
+        })
         .from(inventoryLedger)
+        .innerJoin(
+          products,
+          and(
+            eq(products.organisationId, inventoryLedger.organisationId),
+            eq(products.id, inventoryLedger.productId),
+          ),
+        )
+        .leftJoin(
+          productBatches,
+          and(
+            eq(productBatches.organisationId, inventoryLedger.organisationId),
+            eq(productBatches.id, inventoryLedger.batchId),
+          ),
+        )
         .where(and(...conditions))
         .orderBy(desc(inventoryLedger.createdAt), desc(inventoryLedger.id))
         .limit(query.limit + 1);
@@ -292,12 +328,15 @@ export async function registerInventoryRoutes(
       SELECT
         sb.store_id,
         sb.product_id,
+        p.name AS product_name,
+        p.sku AS sku,
         sb.quantity_on_hand AS balance_qty,
         COALESCE(l.ledger_qty, 0) AS ledger_qty,
         COALESCE(b.batch_qty, 0) AS batch_qty,
         sb.quantity_on_hand - COALESCE(l.ledger_qty, 0) AS balance_vs_ledger_drift,
         sb.quantity_on_hand - COALESCE(b.batch_qty, 0) AS balance_vs_batch_drift
       FROM stock_balances sb
+      INNER JOIN products p ON p.organisation_id = sb.organisation_id AND p.id = sb.product_id
       LEFT JOIN ledger_sum l ON l.store_id = sb.store_id AND l.product_id = sb.product_id
       LEFT JOIN batch_sum b ON b.store_id = sb.store_id AND b.product_id = sb.product_id
       WHERE sb.organisation_id = ${orgId}::uuid
@@ -312,6 +351,8 @@ export async function registerInventoryRoutes(
     const drifts = (res.rows as Record<string, unknown>[]).map((r) => ({
       storeId: String(r.store_id),
       productId: String(r.product_id),
+      productName: String(r.product_name),
+      sku: String(r.sku),
       balanceQty: String(r.balance_qty),
       ledgerQty: String(r.ledger_qty),
       batchQty: String(r.batch_qty),
@@ -345,8 +386,6 @@ export async function registerInventoryRoutes(
       const orgId = request.auth!.orgId!;
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = ReconciliationRepairSchema.parse(request.body);
-      await requireStoreAccess(db, request.auth!, body.storeId, ['OWNER']);
-
       if (body.direction === 'LEDGER_CORRECTION_TO_COUNT' && body.countedQuantity === undefined) {
         throw new AppError(
           400,
@@ -354,12 +393,13 @@ export async function registerInventoryRoutes(
           'countedQuantity is required when direction is LEDGER_CORRECTION_TO_COUNT.',
         );
       }
-
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.storeId, ['OWNER']);
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.storeId,
             actorId: request.auth!.userId,
             routeKey: 'POST /api/v1/inventory/reconciliation/repair',
             idemKey,
@@ -412,7 +452,7 @@ export async function registerInventoryRoutes(
               await tx.insert(outboxEvents).values({
                 organisationId: orgId,
                 storeId: body.storeId,
-                eventType: 'RECONCILIATION_REPAIRED',
+                eventType: OUTBOX_EVENT_TYPES.RECONCILIATION_REPAIRED,
                 aggregateType: 'STOCK_BALANCE',
                 aggregateId: bal.id,
                 payloadJson: {
@@ -488,7 +528,7 @@ export async function registerInventoryRoutes(
             await tx.insert(outboxEvents).values({
               organisationId: orgId,
               storeId: body.storeId,
-              eventType: 'RECONCILIATION_REPAIRED',
+              eventType: OUTBOX_EVENT_TYPES.RECONCILIATION_REPAIRED,
               aggregateType: 'STOCK_BALANCE',
               aggregateId: bal.id,
               payloadJson: {
@@ -511,8 +551,8 @@ export async function registerInventoryRoutes(
               ledgerDelta: formatScaled4(ledgerDeltaScaled4),
             };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -598,17 +638,25 @@ export async function registerInventoryRoutes(
       const orgId = request.auth!.orgId!;
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = CreateStockAdjustmentSchema.parse(request.body);
-      await requireStoreAccess(db, request.auth!, body.storeId, [
-        'OWNER',
-        'MANAGER',
-        'INVENTORY_CLERK',
-      ]);
+      if (body.reasonCode === 'RECONCILIATION_REPAIR') {
+        throw new AppError(
+          403,
+          ERROR_CODES.FORBIDDEN,
+          'RECONCILIATION_REPAIR must use the OWNER-only reconciliation repair endpoint.',
+        );
+      }
 
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.storeId, [
+          'OWNER',
+          'MANAGER',
+          'INVENTORY_CLERK',
+        ]);
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.storeId,
             actorId: request.auth!.userId,
             routeKey: 'POST /api/v1/stock-adjustments',
             idemKey,
@@ -624,8 +672,8 @@ export async function registerInventoryRoutes(
               notes: body.notes ?? null,
               items: body.items,
             }),
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -690,9 +738,65 @@ export async function registerInventoryRoutes(
         .orderBy(desc(stockTransfers.createdAt), desc(stockTransfers.id))
         .limit(query.limit + 1);
 
-      return reply.status(200).send(
-        buildCursorPage(rows, query.limit, (r) => ({ t: r.createdAt, id: r.id })),
+      const page = buildCursorPage(rows, query.limit, (r) => ({ t: r.createdAt, id: r.id }));
+      if (page.data.length === 0) {
+        return reply.status(200).send(page);
+      }
+
+      const transferIds = page.data.map((t) => t.id);
+      const storeIds = Array.from(
+        new Set(page.data.flatMap((t) => [t.fromStoreId, t.toStoreId])),
       );
+
+      const [storeRows, itemRows] = await Promise.all([
+        db
+          .select({ id: stores.id, name: stores.name })
+          .from(stores)
+          .where(and(eq(stores.organisationId, orgId), inArray(stores.id, storeIds))),
+        db
+          .select({
+            id: stockTransferItems.id,
+            transferId: stockTransferItems.transferId,
+            productId: stockTransferItems.productId,
+            productName: products.name,
+            quantityRequested: stockTransferItems.quantityRequested,
+            quantityDispatched: stockTransferItems.quantityDispatched,
+            quantityReceived: stockTransferItems.quantityReceived,
+            unitCostMinor: stockTransferItems.unitCostMinor,
+          })
+          .from(stockTransferItems)
+          .innerJoin(
+            products,
+            and(
+              eq(products.organisationId, stockTransferItems.organisationId),
+              eq(products.id, stockTransferItems.productId),
+            ),
+          )
+          .where(
+            and(
+              eq(stockTransferItems.organisationId, orgId),
+              inArray(stockTransferItems.transferId, transferIds),
+            ),
+          ),
+      ]);
+
+      const storeNameMap = new Map(storeRows.map((s) => [s.id, s.name]));
+      const itemsByTransfer = new Map<string, typeof itemRows>();
+      for (const it of itemRows) {
+        const list = itemsByTransfer.get(it.transferId) ?? [];
+        list.push(it);
+        itemsByTransfer.set(it.transferId, list);
+      }
+
+      return reply.status(200).send({
+        data: page.data.map((t) => ({
+          ...t,
+          fromStoreName: storeNameMap.get(t.fromStoreId) ?? null,
+          toStoreName: storeNameMap.get(t.toStoreId) ?? null,
+          items: itemsByTransfer.get(t.id) ?? [],
+        })),
+        page: page.page,
+      });
     },
   );
 
@@ -725,18 +829,50 @@ export async function registerInventoryRoutes(
         }
       }
 
-      const items = await db
-        .select()
-        .from(stockTransferItems)
-        .where(
-          and(
-            eq(stockTransferItems.organisationId, orgId),
-            eq(stockTransferItems.transferId, transfer.id),
+      const [storeRows, items] = await Promise.all([
+        db
+          .select({ id: stores.id, name: stores.name })
+          .from(stores)
+          .where(
+            and(
+              eq(stores.organisationId, orgId),
+              inArray(stores.id, [transfer.fromStoreId, transfer.toStoreId]),
+            ),
           ),
-        );
+        db
+          .select({
+            id: stockTransferItems.id,
+            transferId: stockTransferItems.transferId,
+            productId: stockTransferItems.productId,
+            productName: products.name,
+            sourceBatchId: stockTransferItems.sourceBatchId,
+            destBatchId: stockTransferItems.destBatchId,
+            quantityRequested: stockTransferItems.quantityRequested,
+            quantityDispatched: stockTransferItems.quantityDispatched,
+            quantityReceived: stockTransferItems.quantityReceived,
+            unitCostMinor: stockTransferItems.unitCostMinor,
+          })
+          .from(stockTransferItems)
+          .innerJoin(
+            products,
+            and(
+              eq(products.organisationId, stockTransferItems.organisationId),
+              eq(products.id, stockTransferItems.productId),
+            ),
+          )
+          .where(
+            and(
+              eq(stockTransferItems.organisationId, orgId),
+              eq(stockTransferItems.transferId, transfer.id),
+            ),
+          ),
+      ]);
+      const storeNameMap = new Map(storeRows.map((s) => [s.id, s.name]));
 
       return reply.status(200).send({
         ...transfer,
+        fromStoreName: storeNameMap.get(transfer.fromStoreId) ?? null,
+        toStoreName: storeNameMap.get(transfer.toStoreId) ?? null,
         items,
       });
     },
@@ -766,11 +902,13 @@ export async function registerInventoryRoutes(
         throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Destination store not found.');
       }
 
-      const outcome = await db.transaction((tx) =>
-        runWithIdempotencyTx(
+      const outcome = await db.transaction(async (tx) => {
+        await requireStoreAccess(tx, request.auth!, body.fromStoreId, ['OWNER', 'MANAGER']);
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: body.fromStoreId,
             actorId: request.auth!.userId,
             routeKey: 'POST /api/v1/stock-transfers',
             idemKey,
@@ -828,8 +966,8 @@ export async function registerInventoryRoutes(
               items: createdItems,
             };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -843,11 +981,29 @@ export async function registerInventoryRoutes(
       const { transferId } = z.object({ transferId: UuidSchema }).parse(request.params);
       const idemKey = extractIdempotencyKey(request, { required: true });
 
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        const [transfer] = await tx
+          .select()
+          .from(stockTransfers)
+          .where(and(eq(stockTransfers.organisationId, orgId), eq(stockTransfers.id, transferId)))
+          .for('update')
+          .limit(1);
+
+        if (!transfer) {
+          throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Stock transfer not found.');
+        }
+
+        const fromStore = await requireStoreAccess(tx, request.auth!, transfer.fromStoreId, [
+          'OWNER',
+          'MANAGER',
+          'INVENTORY_CLERK',
+        ]);
+
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: transfer.fromStoreId,
             actorId: request.auth!.userId,
             routeKey: `POST /api/v1/stock-transfers/${transferId}/dispatch`,
             idemKey,
@@ -855,23 +1011,6 @@ export async function registerInventoryRoutes(
             statusCode: 200,
           },
           async () => {
-            const [transfer] = await tx
-              .select()
-              .from(stockTransfers)
-              .where(and(eq(stockTransfers.organisationId, orgId), eq(stockTransfers.id, transferId)))
-              .for('update')
-              .limit(1);
-
-            if (!transfer) {
-              throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Stock transfer not found.');
-            }
-
-            const fromStore = await requireStoreAccess(db, request.auth!, transfer.fromStoreId, [
-              'OWNER',
-              'MANAGER',
-              'INVENTORY_CLERK',
-            ]);
-
             if (transfer.status !== 'DRAFT') {
               throw new AppError(
                 409,
@@ -1037,7 +1176,7 @@ export async function registerInventoryRoutes(
             await tx.insert(outboxEvents).values({
               organisationId: orgId,
               storeId: transfer.fromStoreId,
-              eventType: 'TRANSFER_DISPATCHED',
+              eventType: OUTBOX_EVENT_TYPES.TRANSFER_DISPATCHED,
               aggregateType: 'STOCK_TRANSFER',
               aggregateId: transfer.id,
               payloadJson: {
@@ -1053,8 +1192,8 @@ export async function registerInventoryRoutes(
               items: finalItems,
             };
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -1069,11 +1208,29 @@ export async function registerInventoryRoutes(
       const idemKey = extractIdempotencyKey(request, { required: true });
       const body = ReceiveStockTransferSchema.parse(request.body);
 
-      const outcome = await withRetryableLockTx(db, (tx) =>
-        runWithIdempotencyTx(
+      const outcome = await withRetryableLockTx(db, async (tx) => {
+        const [transfer] = await tx
+          .select()
+          .from(stockTransfers)
+          .where(and(eq(stockTransfers.organisationId, orgId), eq(stockTransfers.id, transferId)))
+          .for('update')
+          .limit(1);
+
+        if (!transfer) {
+          throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Stock transfer not found.');
+        }
+
+        await requireStoreAccess(tx, request.auth!, transfer.toStoreId, [
+          'OWNER',
+          'MANAGER',
+          'INVENTORY_CLERK',
+        ]);
+
+        return runWithIdempotencyTx(
           tx,
           {
             organisationId: orgId,
+            storeId: transfer.toStoreId,
             actorId: request.auth!.userId,
             routeKey: `POST /api/v1/stock-transfers/${transferId}/receive`,
             idemKey,
@@ -1081,23 +1238,6 @@ export async function registerInventoryRoutes(
             statusCode: 200,
           },
           async () => {
-            const [transfer] = await tx
-              .select()
-              .from(stockTransfers)
-              .where(and(eq(stockTransfers.organisationId, orgId), eq(stockTransfers.id, transferId)))
-              .for('update')
-              .limit(1);
-
-            if (!transfer) {
-              throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Stock transfer not found.');
-            }
-
-            await requireStoreAccess(db, request.auth!, transfer.toStoreId, [
-              'OWNER',
-              'MANAGER',
-              'INVENTORY_CLERK',
-            ]);
-
             if (transfer.status !== 'DISPATCHED' && transfer.status !== 'PARTIALLY_RECEIVED') {
               throw new AppError(
                 409,
@@ -1253,7 +1393,7 @@ export async function registerInventoryRoutes(
             await tx.insert(outboxEvents).values({
               organisationId: orgId,
               storeId: transfer.toStoreId,
-              eventType: 'TRANSFER_RECEIVED',
+              eventType: OUTBOX_EVENT_TYPES.TRANSFER_RECEIVED,
               aggregateType: 'STOCK_TRANSFER',
               aggregateId: transfer.id,
               payloadJson: {
@@ -1265,8 +1405,8 @@ export async function registerInventoryRoutes(
 
             return updated!;
           },
-        ),
-      );
+        );
+      });
 
       return sendIdempotentReply(reply, outcome);
     },
@@ -1291,7 +1431,7 @@ export async function registerInventoryRoutes(
           throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Stock transfer not found.');
         }
 
-        await requireStoreAccess(db, request.auth!, transfer.fromStoreId, ['OWNER', 'MANAGER']);
+        await requireStoreAccess(tx, request.auth!, transfer.fromStoreId, ['OWNER', 'MANAGER']);
 
         if (transfer.status !== 'DRAFT') {
           throw new AppError(

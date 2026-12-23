@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
+  Download,
   PackageCheck,
   Plus,
   RefreshCw,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
@@ -56,6 +58,7 @@ export default function PurchasesPage() {
 
   const [receivingPo, setReceivingPo] = useState<PurchaseOrderDto | null>(null);
   const [invoiceNumber, setInvoiceNumber] = useState('');
+  const [invoiceFile, setInvoiceFile] = useState<File | null>(null);
   const [receiveLines, setReceiveLines] = useState<ReceiveLineState[]>([]);
   const [submittingReceive, setSubmittingReceive] = useState(false);
 
@@ -164,6 +167,7 @@ export default function PurchasesPage() {
   const openReceiveModal = (po: PurchaseOrderDto) => {
     setReceivingPo(po);
     setInvoiceNumber('');
+    setInvoiceFile(null);
     const todayTag = new Date().toISOString().slice(0, 10).replace(/-/g, '');
     setReceiveLines(
       po.items.map((item, idx) => {
@@ -191,6 +195,11 @@ export default function PurchasesPage() {
     setSubmittingReceive(true);
     setBanner(null);
     try {
+      let invoiceFileId: string | undefined;
+      if (invoiceFile) {
+        const uploaded = await api.uploadInvoiceFile(activeStoreId, invoiceFile);
+        invoiceFileId = uploaded.id;
+      }
       const items = receiveLines.map((line) => ({
         productId: line.productId,
         inputUnit: line.inputUnit,
@@ -202,9 +211,11 @@ export default function PurchasesPage() {
       const res = await api.receivePurchase(receivingPo.id, {
         storeId: activeStoreId,
         invoiceNumber: invoiceNumber.trim() || undefined,
+        invoiceFileId,
         items,
       });
       setReceivingPo(null);
+      setInvoiceFile(null);
       setBanner({
         tone: 'success',
         text: `Received stock (${res.purchaseStatus}) — total ${formatINR(res.totalAmountMinor)}.`,
@@ -217,6 +228,18 @@ export default function PurchasesPage() {
       });
     } finally {
       setSubmittingReceive(false);
+    }
+  };
+
+  const handleDownloadInvoice = async (fileId: string) => {
+    try {
+      const res = await api.getFileDownloadUrl(fileId);
+      window.open(res.downloadUrl, '_blank', 'noopener,noreferrer');
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof ApiClientError ? err.message : 'Unable to fetch invoice download URL.',
+      });
     }
   };
 
@@ -346,11 +369,24 @@ export default function PurchasesPage() {
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
                     {po.totalAmountMinor !== undefined && (
                       <span className="font-heading text-base font-bold tabular-nums">
                         {formatINR(po.totalAmountMinor)}
                       </span>
+                    )}
+                    {po.receipts?.map((rec) =>
+                      rec.invoiceFileId ? (
+                        <button
+                          key={rec.id}
+                          type="button"
+                          onClick={() => void handleDownloadInvoice(rec.invoiceFileId!)}
+                          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155]"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          Invoice {rec.invoiceNumber ? `(${rec.invoiceNumber})` : ''}
+                        </button>
+                      ) : null,
                     )}
                     {receivable && (
                       <button
@@ -610,21 +646,39 @@ export default function PurchasesPage() {
             </div>
 
             <form onSubmit={(e) => void handleReceive(e)} className="mt-4 space-y-4">
-              <div>
-                <label
-                  htmlFor="rcv-invoice"
-                  className="block text-xs font-semibold text-[#94A3B8]"
-                >
-                  Supplier Invoice Number (optional)
-                </label>
-                <input
-                  id="rcv-invoice"
-                  type="text"
-                  value={invoiceNumber}
-                  onChange={(e) => setInvoiceNumber(e.target.value)}
-                  placeholder="e.g., SUP-2026-441"
-                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
-                />
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="rcv-invoice"
+                    className="block text-xs font-semibold text-[#94A3B8]"
+                  >
+                    Supplier Invoice Number (optional)
+                  </label>
+                  <input
+                    id="rcv-invoice"
+                    type="text"
+                    value={invoiceNumber}
+                    onChange={(e) => setInvoiceNumber(e.target.value)}
+                    placeholder="e.g., SUP-2026-441"
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="rcv-invoice-file"
+                    className="flex items-center gap-1.5 text-xs font-semibold text-[#94A3B8]"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    <span>Invoice Scan (PDF/PNG/JPEG/WEBP)</span>
+                  </label>
+                  <input
+                    id="rcv-invoice-file"
+                    type="file"
+                    accept="application/pdf,image/png,image/jpeg,image/webp"
+                    onChange={(e) => setInvoiceFile(e.target.files?.[0] ?? null)}
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC] file:mr-2 file:rounded file:border-0 file:bg-[#1E293B] file:px-2 file:py-1 file:text-xs file:font-semibold file:text-[#F8FAFC]"
+                  />
+                </div>
               </div>
 
               <div className="space-y-3">

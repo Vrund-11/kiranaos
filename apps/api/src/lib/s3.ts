@@ -34,11 +34,17 @@ function formatAmzDates(date = new Date()): { amzDate: string; dateStamp: string
 }
 
 function buildObjectUrlParts(env: Env, objectKey: string) {
-  const base = new URL(env.MINIO_ENDPOINT);
+  if (!objectKey || objectKey.includes('\\') || objectKey.includes('\0')) {
+    throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Invalid object key.');
+  }
   const cleanKey = objectKey.replace(/^\/+/, '');
+  const segments = cleanKey.split('/');
+  if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+    throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Invalid object key path traversal.');
+  }
+  const base = new URL(env.MINIO_ENDPOINT);
   const basePath = base.pathname.replace(/\/+$/, '');
-  const encodedPath = `${basePath}/${encodeRfc3986(env.MINIO_BUCKET)}/${cleanKey
-    .split('/')
+  const encodedPath = `${basePath}/${encodeRfc3986(env.MINIO_BUCKET)}/${segments
     .map(encodeRfc3986)
     .join('/')}`;
   const origin = `${base.protocol}//${base.host}`;
@@ -55,6 +61,8 @@ export function createPresignedS3Url(
     method: 'GET' | 'PUT';
     objectKey: string;
     expiresInSec?: number;
+    responseContentDisposition?: string;
+    responseContentType?: string;
   },
 ): string {
   const expiresInSec = params.expiresInSec ?? 900;
@@ -69,6 +77,14 @@ export function createPresignedS3Url(
     ['X-Amz-Expires', String(expiresInSec)],
     ['X-Amz-SignedHeaders', 'host'],
   ];
+  if (params.method === 'GET') {
+    if (params.responseContentDisposition) {
+      queryEntries.push(['response-content-disposition', params.responseContentDisposition]);
+    }
+    if (params.responseContentType) {
+      queryEntries.push(['response-content-type', params.responseContentType]);
+    }
+  }
   queryEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 
   const canonicalQuery = queryEntries
@@ -100,7 +116,7 @@ export function createPresignedS3Url(
 async function signedS3Fetch(
   env: Env,
   params: {
-    method: 'PUT' | 'HEAD';
+    method: 'GET' | 'PUT' | 'HEAD' | 'DELETE';
     objectKey: string;
     body?: Buffer;
     contentType?: string;
@@ -208,6 +224,51 @@ export async function headObjectInMinio(
   }
   const len = res.headers.get('content-length');
   return { exists: true, contentLength: len ? Number(len) : undefined };
+}
+
+export async function getObjectFromMinio(
+  env: Env,
+  objectKey: string,
+  maxBytes = env.MAX_UPLOAD_BYTES,
+): Promise<Buffer> {
+  const res = await signedS3Fetch(env, {
+    method: 'GET',
+    objectKey,
+  });
+  if (res.status === 404) {
+    throw new AppError(404, ERROR_CODES.NOT_FOUND, 'Uploaded object not found in storage.');
+  }
+  if (!res.ok) {
+    throw new AppError(
+      503,
+      ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+      `Object storage GET failed (HTTP ${res.status}).`,
+    );
+  }
+  const lenHeader = res.headers.get('content-length');
+  if (lenHeader && Number(lenHeader) > maxBytes) {
+    throw new AppError(413, ERROR_CODES.FILE_TOO_LARGE, 'Uploaded file exceeds size limit.');
+  }
+  const arr = await res.arrayBuffer();
+  const buf = Buffer.from(arr);
+  if (buf.length > maxBytes) {
+    throw new AppError(413, ERROR_CODES.FILE_TOO_LARGE, 'Uploaded file exceeds size limit.');
+  }
+  return buf;
+}
+
+export async function deleteObjectFromMinio(env: Env, objectKey: string): Promise<void> {
+  const res = await signedS3Fetch(env, {
+    method: 'DELETE',
+    objectKey,
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new AppError(
+      503,
+      ERROR_CODES.DEPENDENCY_UNAVAILABLE,
+      `Failed to delete object from storage (HTTP ${res.status}).`,
+    );
+  }
 }
 
 export function detectAllowedInvoiceMime(buf: Buffer, declaredMime?: string): string | null {
