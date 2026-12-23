@@ -135,7 +135,7 @@ describe('@kiranaos/contracts', () => {
       ],
     });
     expect(batch.commands).toHaveLength(1);
-    expect(Object.keys(OUTBOX_EVENT_TYPES)).toHaveLength(11);
+    expect(Object.keys(OUTBOX_EVENT_TYPES)).toHaveLength(14);
 
     expect(() => DecimalQuantitySchema.parse('1'.repeat(20))).toThrow();
     expect(() => NonNegativeMinorSchema.parse(1_000_000_000_001)).toThrow();

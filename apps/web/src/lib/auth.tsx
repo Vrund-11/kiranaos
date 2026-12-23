@@ -32,9 +32,23 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isLoading: boolean;
   login: (email: string, password: string) => Promise<AuthSessionResponse>;
+  register: (body: {
+    organisationName: string;
+    organisationSlug?: string;
+    storeName: string;
+    storeCode: string;
+    fullName: string;
+    email: string;
+    phone?: string;
+    password: string;
+    currency?: string;
+    taxMode?: 'EXCLUSIVE' | 'INCLUSIVE';
+    timezone?: string;
+  }) => Promise<AuthSessionResponse>;
   logout: () => Promise<void>;
   setActiveStoreId: (storeId: string) => void;
   refreshStores: () => Promise<void>;
+  refreshOrganisation: () => Promise<void>;
   hasRole: (...roles: Role[]) => boolean;
 }
 
@@ -45,7 +59,7 @@ export function getDefaultRouteForRole(
   memberships: readonly AuthMembership[],
 ): string {
   if (!user) return '/login';
-  if (user.isPlatformAdmin) return '/stores';
+  if (user.isPlatformAdmin) return '/admin/organisations';
   const role = memberships[0]?.role;
   switch (role) {
     case 'CASHIER':
@@ -57,7 +71,7 @@ export function getDefaultRouteForRole(
     case 'OWNER':
     case 'MANAGER':
     default:
-      return '/pos';
+      return '/dashboard';
   }
 }
 
@@ -133,6 +147,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [applySession],
   );
 
+  const register = useCallback(
+    async (body: {
+      organisationName: string;
+      organisationSlug?: string;
+      storeName: string;
+      storeCode: string;
+      fullName: string;
+      email: string;
+      phone?: string;
+      password: string;
+      currency?: string;
+      taxMode?: 'EXCLUSIVE' | 'INCLUSIVE';
+      timezone?: string;
+    }): Promise<AuthSessionResponse> => {
+      const res = await api.register(body);
+      await applySession(res);
+      return res;
+    },
+    [applySession],
+  );
+
   const logout = useCallback(async () => {
     try {
       await api.logout();
@@ -165,6 +200,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refreshStores = useCallback(async () => {
     await loadStores(memberships);
   }, [loadStores, memberships]);
+
+  const refreshOrganisation = useCallback(async () => {
+    try {
+      const org = await api.getOrganisation();
+      setOrganisation(org);
+    } catch {
+      // Ignore if offline or platform admin
+    }
+  }, []);
 
   const activeStore = useMemo(
     () => stores.find((s) => s.id === activeStoreId) ?? null,
@@ -202,9 +246,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       isAuthenticated: Boolean(user),
       isLoading,
       login,
+      register,
       logout,
       setActiveStoreId,
       refreshStores,
+      refreshOrganisation,
       hasRole,
     }),
     [
@@ -217,9 +263,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       activeRole,
       isLoading,
       login,
+      register,
       logout,
       setActiveStoreId,
       refreshStores,
+      refreshOrganisation,
       hasRole,
     ],
   );

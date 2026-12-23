@@ -156,6 +156,15 @@ export default function LoginPage() {
             >
               {submitting ? 'Signing in…' : 'Sign In'}
             </button>
+
+            <div className="flex items-center justify-between pt-1 text-xs text-[#94A3B8]">
+              <Link to="/register" className="font-semibold text-[#F8FAFC] underline">
+                Create Shop Account
+              </Link>
+              <Link to="/accept-invite" className="font-semibold text-[#94A3B8] hover:text-[#F8FAFC] underline">
+                Accept Staff Invite
+              </Link>
+            </div>
           </form>
 
           {import.meta.env.DEV && (

@@ -6,7 +6,10 @@ import {
   Package,
   Plus,
   RefreshCw,
+  Ruler,
   Search,
+  Tag,
+  Trash2,
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
@@ -15,7 +18,7 @@ import { useAuth } from '../lib/auth.js';
 import { formatINR, formatQty, parseRupeesToMinor } from '../lib/format.js';
 import { getCatalogSnapshot, upsertCatalogSnapshot } from '../lib/offline-db.js';
 import { useSync } from '../lib/sync-engine.js';
-import type { CategoryDto, ProductDto } from '../lib/types.js';
+import type { CategoryDto, ProductDto, SupplierDto, UnitConversionDto } from '../lib/types.js';
 
 interface ProductFormState {
   categoryId: string;
@@ -54,10 +57,12 @@ function minorToRupeesInput(minor: number): string {
 export default function ProductsPage() {
   const { activeStoreId, hasRole } = useAuth();
   const { isOnline } = useSync();
-  const canEdit = hasRole('OWNER');
+  const canEdit = hasRole('OWNER', 'MANAGER');
+  const isOwner = hasRole('OWNER');
 
   const [products, setProducts] = useState<ProductDto[]>([]);
   const [categories, setCategories] = useState<CategoryDto[]>([]);
+  const [suppliers, setSuppliers] = useState<SupplierDto[]>([]);
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [loading, setLoading] = useState(true);
@@ -69,21 +74,59 @@ export default function ProductsPage() {
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Categories modal
+  const [catModalOpen, setCatModalOpen] = useState(false);
+  const [editingCat, setEditingCat] = useState<CategoryDto | null>(null);
+  const [catName, setCatName] = useState('');
+  const [catActive, setCatActive] = useState(true);
+  const [savingCat, setSavingCat] = useState(false);
+
+  // Product detail drawer (Unit Conversions + Suppliers)
+  const [detailProduct, setDetailProduct] = useState<ProductDto | null>(null);
+  const [detailUnits, setDetailUnits] = useState<UnitConversionDto[]>([]);
+  const [detailSuppliers, setDetailSuppliers] = useState<
+    Array<{
+      supplierId: string;
+      supplierName: string;
+      supplierSku: string | null;
+      lastUnitCostMinor: number | null;
+      leadTimeDays: number | null;
+      isPrimary: boolean;
+    }>
+  >([]);
+  const [unitCode, setUnitCode] = useState('pack');
+  const [factorToBase, setFactorToBase] = useState('12');
+  const [unitBarcode, setUnitBarcode] = useState('');
+  const [unitDefPurchase, setUnitDefPurchase] = useState(false);
+  const [unitDefSale, setUnitDefSale] = useState(false);
+  const [linkSupId, setLinkSupId] = useState('');
+  const [linkSupSku, setLinkSupSku] = useState('');
+  const [linkSupCostRupees, setLinkSupCostRupees] = useState('');
+  const [linkSupLeadDays, setLinkSupLeadDays] = useState('');
+  const [linkSupPrimary, setLinkSupPrimary] = useState(false);
+  const [detailBusy, setDetailBusy] = useState(false);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
       if (isOnline) {
-        const [prodRes, catRes] = await Promise.all([
+        const [prodRes, catRes, supRes] = await Promise.all([
           api.listProducts({
             storeId: activeStoreId ?? undefined,
             limit: 200,
           }),
           api.listCategories(),
+          api.listSuppliers().catch(() => ({ data: [] })),
         ]);
         const list = prodRes.data ?? [];
         setProducts(list);
         setCategories(catRes.data ?? []);
+        const supList = supRes.data ?? [];
+        setSuppliers(supList);
+        if (supList[0]) {
+          setLinkSupId((prev) => prev || supList[0]!.id);
+        }
         await upsertCatalogSnapshot(list).catch(() => {});
       } else {
         throw new Error('Offline');
@@ -181,7 +224,7 @@ export default function ProductsPage() {
     setSaving(true);
     try {
       if (editingProduct) {
-        await api.updateProduct(editingProduct.id, {
+        const patchPayload: Record<string, unknown> = {
           categoryId: form.categoryId || null,
           name: form.name.trim(),
           sku: form.sku.trim(),
@@ -189,13 +232,16 @@ export default function ProductsPage() {
           baseUnit: form.baseUnit,
           allowFractional: form.allowFractional,
           trackExpiry: form.trackExpiry,
-          costPriceMinor,
-          sellingPriceMinor,
-          taxRateBps,
           reorderLevel: form.reorderLevel.trim(),
-          active: form.active,
           ...(editingProduct.version ? { expectedVersion: editingProduct.version } : {}),
-        });
+        };
+        if (isOwner) {
+          patchPayload.costPriceMinor = costPriceMinor;
+          patchPayload.sellingPriceMinor = sellingPriceMinor;
+          patchPayload.taxRateBps = taxRateBps;
+          patchPayload.active = form.active;
+        }
+        await api.updateProduct(editingProduct.id, patchPayload);
       } else {
         await api.createProduct({
           categoryId: form.categoryId || null,
@@ -222,6 +268,105 @@ export default function ProductsPage() {
     }
   };
 
+  const openDetailDrawer = async (product: ProductDto) => {
+    setDetailProduct(product);
+    setDetailBusy(true);
+    try {
+      const full = await api.getProduct(product.id, activeStoreId ?? undefined);
+      setDetailUnits(full.units ?? full.unitConversions ?? []);
+      setDetailSuppliers(full.suppliers ?? []);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : 'Unable to load product details.');
+    } finally {
+      setDetailBusy(false);
+    }
+  };
+
+  const handleAddUnit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!detailProduct || !unitCode.trim() || !factorToBase.trim()) return;
+    setDetailBusy(true);
+    try {
+      await api.addProductUnit(detailProduct.id, {
+        unitCode: unitCode.trim(),
+        factorToBase: factorToBase.trim(),
+        barcode: unitBarcode.trim() || undefined,
+        isDefaultPurchaseUnit: unitDefPurchase,
+        isDefaultSaleUnit: unitDefSale,
+      });
+      setUnitBarcode('');
+      const full = await api.getProduct(detailProduct.id, activeStoreId ?? undefined);
+      setDetailUnits(full.units ?? full.unitConversions ?? []);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : 'Unable to add unit conversion.');
+    } finally {
+      setDetailBusy(false);
+    }
+  };
+
+  const handleDeleteUnit = async (unitId: string) => {
+    if (!detailProduct) return;
+    setDetailBusy(true);
+    try {
+      await api.deleteProductUnit(detailProduct.id, unitId);
+      const full = await api.getProduct(detailProduct.id, activeStoreId ?? undefined);
+      setDetailUnits(full.units ?? full.unitConversions ?? []);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : 'Unable to delete unit.');
+    } finally {
+      setDetailBusy(false);
+    }
+  };
+
+  const handleLinkSupplier = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!detailProduct || !linkSupId) return;
+    setDetailBusy(true);
+    try {
+      await api.linkProductSupplier(detailProduct.id, {
+        supplierId: linkSupId,
+        supplierSku: linkSupSku.trim() || undefined,
+        lastUnitCostMinor: linkSupCostRupees.trim()
+          ? parseRupeesToMinor(linkSupCostRupees)
+          : undefined,
+        leadTimeDays: linkSupLeadDays.trim() ? Number(linkSupLeadDays) : undefined,
+        isPrimary: linkSupPrimary,
+      });
+      setLinkSupSku('');
+      setLinkSupCostRupees('');
+      setLinkSupLeadDays('');
+      const full = await api.getProduct(detailProduct.id, activeStoreId ?? undefined);
+      setDetailSuppliers(full.suppliers ?? []);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : 'Unable to link supplier.');
+    } finally {
+      setDetailBusy(false);
+    }
+  };
+
+  const handleSaveCategory = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!catName.trim()) return;
+    setSavingCat(true);
+    try {
+      if (editingCat) {
+        await api.updateCategory(editingCat.id, { name: catName.trim(), active: catActive });
+      } else {
+        await api.createCategory({ name: catName.trim() });
+      }
+      setEditingCat(null);
+      setCatName('');
+      setCatActive(true);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof ApiClientError ? err.message : 'Unable to save category.');
+    } finally {
+      setSavingCat(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -242,15 +387,31 @@ export default function ProductsPage() {
             Refresh
           </button>
           {canEdit && (
-            <button
-              type="button"
-              disabled={!isOnline}
-              onClick={openCreateModal}
-              className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black hover:opacity-90 disabled:opacity-50"
-            >
-              <Plus className="h-4 w-4" />
-              Add Product
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={!isOnline}
+                onClick={() => {
+                  setEditingCat(null);
+                  setCatName('');
+                  setCatActive(true);
+                  setCatModalOpen(true);
+                }}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-[#334155] bg-[#1E293B] px-3.5 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155] disabled:opacity-50"
+              >
+                <Tag className="h-4 w-4" />
+                Categories
+              </button>
+              <button
+                type="button"
+                disabled={!isOnline}
+                onClick={openCreateModal}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black hover:opacity-90 disabled:opacity-50"
+              >
+                <Plus className="h-4 w-4" />
+                Add Product
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -384,16 +545,27 @@ export default function ProductsPage() {
                     </td>
                     {canEdit && (
                       <td className="px-4 py-3 text-right">
-                        <button
-                          type="button"
-                          disabled={!isOnline}
-                          onClick={() => openEditModal(p)}
-                          aria-label={`Edit ${p.name}`}
-                          className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155] disabled:opacity-50"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                          Edit
-                        </button>
+                        <div className="inline-flex gap-1.5">
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() => void openDetailDrawer(p)}
+                            className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-1.5 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155] disabled:opacity-50"
+                          >
+                            <Ruler className="h-3.5 w-3.5" />
+                            Units/Suppliers
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!isOnline}
+                            onClick={() => openEditModal(p)}
+                            aria-label={`Edit ${p.name}`}
+                            className="inline-flex min-h-11 items-center gap-1 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-1.5 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155] disabled:opacity-50"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                            Edit
+                          </button>
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -516,9 +688,10 @@ export default function ProductsPage() {
                     id="prod-cost"
                     type="text"
                     inputMode="decimal"
+                    disabled={Boolean(editingProduct && !isOwner)}
                     value={form.costRupees}
                     onChange={(e) => setForm((f) => ({ ...f, costRupees: e.target.value }))}
-                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums"
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums disabled:opacity-50"
                   />
                 </div>
                 <div>
@@ -529,9 +702,10 @@ export default function ProductsPage() {
                     id="prod-sell"
                     type="text"
                     inputMode="decimal"
+                    disabled={Boolean(editingProduct && !isOwner)}
                     value={form.sellingRupees}
                     onChange={(e) => setForm((f) => ({ ...f, sellingRupees: e.target.value }))}
-                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums"
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums disabled:opacity-50"
                   />
                 </div>
                 <div>
@@ -543,9 +717,10 @@ export default function ProductsPage() {
                     type="number"
                     min={0}
                     max={10000}
+                    disabled={Boolean(editingProduct && !isOwner)}
                     value={form.taxRateBps}
                     onChange={(e) => setForm((f) => ({ ...f, taxRateBps: e.target.value }))}
-                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums"
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums disabled:opacity-50"
                   />
                 </div>
                 <div>
@@ -582,7 +757,7 @@ export default function ProductsPage() {
                   />
                   <span>Track expiry (FEFO batches)</span>
                 </label>
-                {editingProduct && (
+                {editingProduct && isOwner && (
                   <label className="inline-flex items-center gap-2 cursor-pointer">
                     <input
                       type="checkbox"
@@ -619,6 +794,328 @@ export default function ProductsPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {catModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cat-modal-title"
+        >
+          <div className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-xl border border-[#334155] bg-[#0E1223] p-5 text-[#F8FAFC] space-y-4">
+            <div className="flex items-center justify-between border-b border-[#334155] pb-3">
+              <h2 id="cat-modal-title" className="font-heading text-lg font-bold">
+                Product Categories
+              </h2>
+              <button
+                type="button"
+                onClick={() => setCatModalOpen(false)}
+                aria-label="Close categories modal"
+                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSaveCategory(e)} className="space-y-3">
+              <div>
+                <label htmlFor="cat-name" className="block text-xs font-semibold text-[#94A3B8]">
+                  {editingCat ? `Edit Category (${editingCat.name})` : 'New Category Name'}
+                </label>
+                <div className="mt-1 flex gap-2">
+                  <input
+                    id="cat-name"
+                    type="text"
+                    required
+                    value={catName}
+                    onChange={(e) => setCatName(e.target.value)}
+                    placeholder="e.g., Snacks & Biscuits"
+                    className="min-h-11 flex-1 rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingCat}
+                    className="min-h-11 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black disabled:opacity-50"
+                  >
+                    {editingCat ? 'Update' : 'Add'}
+                  </button>
+                </div>
+              </div>
+              {editingCat && (
+                <div className="flex items-center justify-between text-xs">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={catActive}
+                      onChange={(e) => setCatActive(e.target.checked)}
+                      className="h-4 w-4 accent-[#EF4444]"
+                    />
+                    <span>Active</span>
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCat(null);
+                      setCatName('');
+                    }}
+                    className="text-[#94A3B8] underline"
+                  >
+                    Cancel edit
+                  </button>
+                </div>
+              )}
+            </form>
+
+            <div className="space-y-2 border-t border-[#334155] pt-3">
+              {categories.map((c) => (
+                <div
+                  key={c.id}
+                  className="flex items-center justify-between rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs"
+                >
+                  <div>
+                    <p className="font-semibold text-[#F8FAFC]">{c.name}</p>
+                    <p className="font-mono text-[11px] text-[#94A3B8]">{c.slug}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingCat(c);
+                      setCatName(c.name);
+                      setCatActive(c.active ?? true);
+                    }}
+                    className="min-h-9 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-1 font-semibold"
+                  >
+                    Edit
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {detailProduct && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="prod-detail-title"
+        >
+          <div className="flex h-full w-full max-w-xl flex-col border-l border-[#334155] bg-[#020617] text-[#F8FAFC]">
+            <div className="flex items-center justify-between border-b border-[#334155] bg-[#0E1223] px-5 py-4">
+              <div>
+                <h2 id="prod-detail-title" className="font-heading text-lg font-bold">
+                  {detailProduct.name}
+                </h2>
+                <p className="text-xs text-[#94A3B8]">
+                  Base unit: {detailProduct.baseUnit} · SKU {detailProduct.sku}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDetailProduct(null)}
+                aria-label="Close product detail drawer"
+                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-6">
+              <section className="space-y-3">
+                <h3 className="font-heading text-sm font-bold">Unit Conversions</h3>
+                <div className="space-y-2">
+                  {detailUnits.length === 0 ? (
+                    <p className="text-xs text-[#94A3B8]">
+                      Only base unit ({detailProduct.baseUnit}) configured.
+                    </p>
+                  ) : (
+                    detailUnits.map((u) => (
+                      <div
+                        key={u.id}
+                        className="flex items-center justify-between rounded-lg border border-[#334155] bg-[#0E1223] px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <p className="font-bold">
+                            1 {u.unitCode} = {u.factorToBase} {detailProduct.baseUnit}
+                          </p>
+                          <p className="font-mono text-[11px] text-[#94A3B8]">
+                            Barcode: {u.barcode ?? '—'}
+                            {u.isDefaultPurchaseUnit ? ' · Default Purchase' : ''}
+                            {u.isDefaultSaleUnit ? ' · Default Sale' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={detailBusy}
+                          onClick={() => void handleDeleteUnit(u.id)}
+                          aria-label={`Delete unit ${u.unitCode}`}
+                          className="inline-flex min-h-9 items-center gap-1 rounded border border-red-500/40 bg-red-950/40 px-2.5 py-1 text-xs text-red-200"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <form
+                  onSubmit={(e) => void handleAddUnit(e)}
+                  className="rounded-xl border border-[#334155] bg-[#0E1223] p-3.5 space-y-2.5"
+                >
+                  <p className="text-xs font-semibold text-[#94A3B8]">Add Unit Conversion</p>
+                  <div className="grid grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="unitCode (pack)"
+                      value={unitCode}
+                      onChange={(e) => setUnitCode(e.target.value)}
+                      className="min-h-11 rounded border border-[#334155] bg-[#020617] px-2.5 text-xs text-[#F8FAFC]"
+                    />
+                    <input
+                      type="text"
+                      required
+                      inputMode="decimal"
+                      placeholder="factorToBase"
+                      value={factorToBase}
+                      onChange={(e) => setFactorToBase(e.target.value)}
+                      className="min-h-11 rounded border border-[#334155] bg-[#020617] px-2.5 text-xs text-[#F8FAFC]"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Barcode (opt)"
+                      value={unitBarcode}
+                      onChange={(e) => setUnitBarcode(e.target.value)}
+                      className="min-h-11 rounded border border-[#334155] bg-[#020617] px-2.5 font-mono text-xs text-[#F8FAFC]"
+                    />
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex gap-3">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={unitDefPurchase}
+                          onChange={(e) => setUnitDefPurchase(e.target.checked)}
+                          className="h-4 w-4 accent-[#EF4444]"
+                        />
+                        <span>Default Purchase</span>
+                      </label>
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={unitDefSale}
+                          onChange={(e) => setUnitDefSale(e.target.checked)}
+                          className="h-4 w-4 accent-[#EF4444]"
+                        />
+                        <span>Default Sale</span>
+                      </label>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={detailBusy}
+                      className="min-h-11 rounded-lg bg-[#EF4444] px-3.5 py-1.5 text-xs font-bold text-black disabled:opacity-50"
+                    >
+                      Add Unit
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              <section className="space-y-3 border-t border-[#334155] pt-4">
+                <h3 className="font-heading text-sm font-bold">Linked Suppliers</h3>
+                <div className="space-y-2">
+                  {detailSuppliers.length === 0 ? (
+                    <p className="text-xs text-[#94A3B8]">No suppliers linked yet.</p>
+                  ) : (
+                    detailSuppliers.map((ls) => (
+                      <div
+                        key={ls.supplierId}
+                        className="flex items-center justify-between rounded-lg border border-[#334155] bg-[#0E1223] px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <p className="font-bold">
+                            {ls.supplierName} {ls.isPrimary ? '· PRIMARY' : ''}
+                          </p>
+                          <p className="text-[#94A3B8]">
+                            SKU: {ls.supplierSku ?? '—'} · Lead: {ls.leadTimeDays ?? '—'}d
+                          </p>
+                        </div>
+                        <span className="font-semibold tabular-nums">
+                          {ls.lastUnitCostMinor !== null ? formatINR(ls.lastUnitCostMinor) : '—'}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                {suppliers.length > 0 && (
+                  <form
+                    onSubmit={(e) => void handleLinkSupplier(e)}
+                    className="rounded-xl border border-[#334155] bg-[#0E1223] p-3.5 space-y-2.5"
+                  >
+                    <p className="text-xs font-semibold text-[#94A3B8]">Link / Update Supplier</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={linkSupId}
+                        onChange={(e) => setLinkSupId(e.target.value)}
+                        className="min-h-11 rounded border border-[#334155] bg-[#020617] px-2 text-xs text-[#F8FAFC]"
+                      >
+                        {suppliers.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        placeholder="Supplier SKU (opt)"
+                        value={linkSupSku}
+                        onChange={(e) => setLinkSupSku(e.target.value)}
+                        className="min-h-11 rounded border border-[#334155] bg-[#020617] px-2.5 font-mono text-xs text-[#F8FAFC]"
+                      />
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="Last cost ₹ (opt)"
+                        value={linkSupCostRupees}
+                        onChange={(e) => setLinkSupCostRupees(e.target.value)}
+                        className="min-h-11 rounded border border-[#334155] bg-[#020617] px-2.5 text-xs text-[#F8FAFC]"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        placeholder="Lead days (opt)"
+                        value={linkSupLeadDays}
+                        onChange={(e) => setLinkSupLeadDays(e.target.value)}
+                        className="min-h-11 rounded border border-[#334155] bg-[#020617] px-2.5 text-xs text-[#F8FAFC]"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between text-xs">
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={linkSupPrimary}
+                          onChange={(e) => setLinkSupPrimary(e.target.checked)}
+                          className="h-4 w-4 accent-[#EF4444]"
+                        />
+                        <span>Primary Supplier</span>
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={detailBusy}
+                        className="min-h-11 rounded-lg bg-[#EF4444] px-3.5 py-1.5 text-xs font-bold text-black disabled:opacity-50"
+                      >
+                        Link Supplier
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </section>
+            </div>
           </div>
         </div>
       )}

@@ -6,15 +6,19 @@ import {
   Building2,
   ClipboardCheck,
   CreditCard,
+  LayoutDashboard,
   LogOut,
   Menu,
   Package,
+  Receipt,
+  ShieldCheck,
   ShoppingCart,
   Store,
   X,
 } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Link, NavLink, useNavigate } from 'react-router-dom';
+import { api } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
 import { useSync } from '../lib/sync-engine.js';
 import { ConflictDrawer } from './ConflictDrawer.js';
@@ -24,11 +28,29 @@ interface NavItem {
   to: string;
   label: string;
   icon: typeof ShoppingCart;
-  roles?: Role[];
+  roles?: Array<Role | 'PLATFORM_ADMIN'>;
 }
 
 const NAV_ITEMS: NavItem[] = [
+  {
+    to: '/admin/organisations',
+    label: 'Organisations & DLQ',
+    icon: ShieldCheck,
+    roles: ['PLATFORM_ADMIN'],
+  },
+  {
+    to: '/dashboard',
+    label: 'Dashboard',
+    icon: LayoutDashboard,
+    roles: ['OWNER', 'MANAGER'],
+  },
   { to: '/pos', label: 'POS Terminal', icon: ShoppingCart, roles: ['OWNER', 'MANAGER', 'CASHIER'] },
+  {
+    to: '/sales',
+    label: 'Sales History',
+    icon: Receipt,
+    roles: ['OWNER', 'MANAGER', 'CASHIER', 'ACCOUNTANT'],
+  },
   {
     to: '/products',
     label: 'Products',
@@ -69,19 +91,55 @@ const NAV_ITEMS: NavItem[] = [
     to: '/notifications',
     label: 'Notifications',
     icon: Bell,
+    roles: ['OWNER', 'MANAGER', 'CASHIER', 'INVENTORY_CLERK', 'ACCOUNTANT'],
   },
 ];
 
 export function AppShell({ children }: { children: ReactNode }) {
-  const { user, organisation, stores, activeStoreId, activeRole, setActiveStoreId, logout } =
-    useAuth();
-  const { queuedCommands, conflictCommands } = useSync();
+  const {
+    user,
+    organisation,
+    stores,
+    activeStoreId,
+    activeRole,
+    isAuthenticated,
+    setActiveStoreId,
+    logout,
+  } = useAuth();
+  const { queuedCommands, conflictCommands, isOnline } = useSync();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
   const navigate = useNavigate();
+
+  const isPlatformAdmin = activeRole === 'PLATFORM_ADMIN';
+
+  useEffect(() => {
+    if (!isAuthenticated || !isOnline || isPlatformAdmin) {
+      setUnreadCount(0);
+      return;
+    }
+    let cancelled = false;
+    const fetchUnread = async () => {
+      try {
+        const res = await api.listNotifications(true);
+        if (!cancelled) {
+          setUnreadCount((res.data ?? []).length);
+        }
+      } catch {
+        // Ignore transient badge poll error
+      }
+    };
+    void fetchUnread();
+    const timer = setInterval(() => void fetchUnread(), 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [isAuthenticated, isOnline, isPlatformAdmin, activeStoreId]);
 
   const visibleNav = NAV_ITEMS.filter((item) => {
     if (!item.roles) return true;
-    if (!activeRole || activeRole === 'PLATFORM_ADMIN') return true;
+    if (!activeRole) return false;
     return item.roles.includes(activeRole);
   });
 
@@ -122,19 +180,34 @@ export function AppShell({ children }: { children: ReactNode }) {
               {mobileMenuOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
             </button>
 
-            <Link to="/pos" className="flex min-w-0 items-center gap-2 sm:gap-2.5">
+            <Link
+              to={
+                isPlatformAdmin
+                  ? '/admin/organisations'
+                  : activeRole === 'OWNER' || activeRole === 'MANAGER'
+                    ? '/dashboard'
+                    : '/pos'
+              }
+              className="flex min-w-0 items-center gap-2 sm:gap-2.5"
+            >
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[#EF4444] text-black">
                 <Store className="h-5 w-5" />
               </div>
               <div className="min-w-0">
                 <span className="font-heading text-sm font-bold tracking-tight sm:text-base">KiranaOS</span>
-                {organisation && (
-                  <p className="hidden truncate text-[11px] leading-none text-[#94A3B8] sm:block">{organisation.name}</p>
-                )}
+                {organisation ? (
+                  <p className="hidden truncate text-[11px] leading-none text-[#94A3B8] sm:block">
+                    {organisation.name}
+                  </p>
+                ) : isPlatformAdmin ? (
+                  <p className="hidden truncate text-[11px] leading-none text-[#94A3B8] sm:block">
+                    Platform Console
+                  </p>
+                ) : null}
               </div>
             </Link>
 
-            {stores.length > 0 && (
+            {!isPlatformAdmin && stores.length > 0 && (
               <div className="hidden md:flex items-center gap-2 pl-2">
                 <label htmlFor="store-switcher" className="sr-only">
                   Active Store
@@ -156,15 +229,22 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2.5">
-            <SyncStatusControls />
+            {!isPlatformAdmin && <SyncStatusControls />}
 
-            <Link
-              to="/notifications"
-              aria-label="Notifications"
-              className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B] text-[#F8FAFC] hover:bg-[#334155]"
-            >
-              <Bell className="h-4 w-4" />
-            </Link>
+            {!isPlatformAdmin && (
+              <Link
+                to="/notifications"
+                aria-label={unreadCount > 0 ? `Notifications (${unreadCount} unread)` : 'Notifications'}
+                className="relative inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B] text-[#F8FAFC] hover:bg-[#334155]"
+              >
+                <Bell className="h-4 w-4" />
+                {unreadCount > 0 && (
+                  <span className="absolute -right-1 -top-1 inline-flex min-w-5 items-center justify-center rounded-full bg-[#EF4444] px-1 py-0.5 text-[10px] font-bold leading-none text-black tabular-nums">
+                    {unreadCount > 99 ? '99+' : unreadCount}
+                  </span>
+                )}
+              </Link>
+            )}
 
             <div className="hidden sm:flex flex-col items-end text-right leading-tight">
               <span className="text-xs font-semibold text-[#F8FAFC]">{user?.fullName}</span>
@@ -190,7 +270,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             mobileMenuOpen ? 'fixed inset-y-16 left-0 z-40 block w-64' : 'hidden'
           } shrink-0 border-r border-[#334155] bg-[#0E1223] p-3 lg:static lg:block lg:w-56 no-print`}
         >
-          {stores.length > 0 && (
+          {!isPlatformAdmin && stores.length > 0 && (
             <div className="mb-3 md:hidden">
               <label htmlFor="store-switcher-mobile" className="block text-xs text-[#94A3B8] mb-1">
                 Active Store

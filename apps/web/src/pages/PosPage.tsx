@@ -1,6 +1,7 @@
 import type { PaymentMethod } from '@kiranaos/contracts';
 import {
   AlertTriangle,
+  Archive,
   Barcode,
   CheckCircle2,
   History,
@@ -8,13 +9,15 @@ import {
   Plus,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShoppingCart,
   Trash2,
   UserPlus,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ReceiptModal } from '../components/ReceiptModal.js';
 import { api, ApiClientError, isNetworkError } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
@@ -24,6 +27,7 @@ import {
   getCatalogSnapshot,
   getCustomersSnapshot,
   getStoreStockSnapshot,
+  listLocalReceipts,
   saveLocalReceipt,
   upsertCatalogSnapshot,
   upsertCustomersSnapshot,
@@ -43,6 +47,7 @@ interface CartLine {
   inputUnit: string;
   factorToBase: string;
   inputQuantity: string;
+  discountRupees: string;
 }
 
 const PAYMENT_MODES: PaymentMethod[] = ['CASH', 'CREDIT', 'DIGITAL_MOCK', 'SPLIT'];
@@ -73,6 +78,8 @@ export default function PosPage() {
   const { activeStoreId, activeStore, organisation, hasRole } = useAuth();
   const { isOnline, commands, enqueueSaleCommand } = useSync();
   const canVoidSale = hasRole('OWNER', 'MANAGER');
+  const canDiscountOrOverride = hasRole('OWNER', 'MANAGER');
+  const canCreateCustomer = hasRole('OWNER', 'MANAGER', 'CASHIER');
 
   const [products, setProducts] = useState<ProductDto[]>([]);
   const [stockMap, setStockMap] = useState<Map<string, StockBalanceDto>>(new Map());
@@ -83,6 +90,7 @@ export default function PosPage() {
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('CASH');
   const [customerId, setCustomerId] = useState<string>('');
   const [splitPaidRupees, setSplitPaidRupees] = useState<string>('');
+  const [overrideReason, setOverrideReason] = useState<string>('');
   const [beepEnabled, setBeepEnabled] = useState(true);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -98,7 +106,22 @@ export default function PosPage() {
   const [voidReason, setVoidReason] = useState('');
   const [voiding, setVoiding] = useState(false);
 
+  // Offline receipts vault drawer
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [localReceipts, setLocalReceipts] = useState<LocalReceiptRecord[]>([]);
+
+  // Inline customer creation modal
+  const [newCustOpen, setNewCustOpen] = useState(false);
+  const [newCustName, setNewCustName] = useState('');
+  const [newCustPhone, setNewCustPhone] = useState('');
+  const [newCustLimitRupees, setNewCustLimitRupees] = useState(() =>
+    canDiscountOrOverride ? '2000.00' : '0.00',
+  );
+  const [creatingCust, setCreatingCust] = useState(false);
+
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const customerSelectRef = useRef<HTMLSelectElement | null>(null);
+  const lastQtyInputRef = useRef<HTMLInputElement | null>(null);
   const lastKeyTimeRef = useRef<number>(0);
   const rapidKeyStreakRef = useRef<number>(0);
 
@@ -258,6 +281,7 @@ export default function PosPage() {
             inputUnit: defaultUnit,
             factorToBase: factor,
             inputQuantity: '1',
+            discountRupees: '0',
           },
         ];
       });
@@ -308,6 +332,54 @@ export default function PosPage() {
     });
   };
 
+  const setCartLineDiscount = (index: number, discountRupees: string) => {
+    setCart((prev) => {
+      const line = prev[index];
+      if (!line) return prev;
+      const copy = [...prev];
+      copy[index] = { ...line, discountRupees };
+      return copy;
+    });
+  };
+
+  const handleInlineCreateCustomer = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!newCustName.trim()) return;
+    let creditLimitMinor = 0;
+    if (canDiscountOrOverride) {
+      try {
+        creditLimitMinor = parseRupeesToMinor(newCustLimitRupees);
+      } catch (err) {
+        setStatusBanner({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Invalid credit limit.',
+        });
+        return;
+      }
+    }
+    setCreatingCust(true);
+    try {
+      const created = await api.createCustomer({
+        name: newCustName.trim(),
+        phone: newCustPhone.trim() || undefined,
+        creditLimitMinor,
+      });
+      setCustomers((prev) => [created, ...prev]);
+      setCustomerId(created.id);
+      setNewCustOpen(false);
+      setNewCustName('');
+      setNewCustPhone('');
+      setStatusBanner({ tone: 'success', text: `Created customer ${created.name}.` });
+    } catch (err) {
+      setStatusBanner({
+        tone: 'error',
+        text: err instanceof ApiClientError ? err.message : 'Unable to create customer.',
+      });
+    } finally {
+      setCreatingCust(false);
+    }
+  };
+
   const estimate = useMemo(() => {
     try {
       const validLines = cart.filter((l) => /^\d+(\.\d{1,4})?$/.test(l.inputQuantity) && Number(l.inputQuantity) > 0);
@@ -328,6 +400,9 @@ export default function PosPage() {
           inputQuantity: l.inputQuantity,
           factorToBase: l.factorToBase,
           allowFractional: l.product.allowFractional,
+          discountMinor: canDiscountOrOverride && l.discountRupees.trim()
+            ? parseRupeesToMinor(l.discountRupees)
+            : 0,
         })),
         taxMode,
       );
@@ -342,7 +417,7 @@ export default function PosPage() {
         error: err instanceof Error ? err.message : 'Invalid quantity conversion',
       };
     }
-  }, [cart, taxMode]);
+  }, [cart, taxMode, canDiscountOrOverride]);
 
   const handleCompleteSale = useCallback(async () => {
     if (!activeStoreId || !activeStore) {
@@ -393,7 +468,10 @@ export default function PosPage() {
       productId: l.product.id,
       inputUnit: l.inputUnit,
       inputQuantity: l.inputQuantity,
-      discountMinor: 0,
+      discountMinor:
+        canDiscountOrOverride && l.discountRupees.trim()
+          ? parseRupeesToMinor(l.discountRupees)
+          : 0,
     }));
 
     const selectedCustomer = customers.find((c) => c.id === customerId) ?? null;
@@ -406,6 +484,9 @@ export default function PosPage() {
         customerId: customerId || null,
         paymentMethod,
         amountPaidMinor,
+        ...(canDiscountOrOverride && overrideReason.trim().length >= 3
+          ? { overrideReason: overrideReason.trim() }
+          : {}),
         items: itemsPayload,
       });
 
@@ -462,6 +543,9 @@ export default function PosPage() {
         customerId: customerId || null,
         paymentMethod,
         amountPaidMinor,
+        ...(canDiscountOrOverride && overrideReason.trim().length >= 3
+          ? { overrideReason: overrideReason.trim() }
+          : {}),
         items: itemsPayload,
       });
 
@@ -496,6 +580,7 @@ export default function PosPage() {
       await saveLocalReceipt(receipt).catch(() => {});
       setCart([]);
       setSplitPaidRupees('');
+      setOverrideReason('');
       setActiveReceipt(receipt);
       setStatusBanner({
         tone: 'success',
@@ -523,6 +608,8 @@ export default function PosPage() {
     paymentMethod,
     customerId,
     splitPaidRupees,
+    overrideReason,
+    canDiscountOrOverride,
     customers,
     isOnline,
     enqueueSaleCommand,
@@ -531,13 +618,20 @@ export default function PosPage() {
     loadPosData,
   ]);
 
-  // Global POS keyboard shortcuts: F2 search, F9 payment mode, Ctrl+Enter / F12 complete sale
+  // Global POS keyboard shortcuts: F2 search, F4 customer, F8 last qty, F9 payment mode, Ctrl+Enter/F12 complete, Esc close modal, Alt+D discard cart
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'F2') {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
+      } else if (e.key === 'F4') {
+        e.preventDefault();
+        customerSelectRef.current?.focus();
+      } else if (e.key === 'F8') {
+        e.preventDefault();
+        lastQtyInputRef.current?.focus();
+        lastQtyInputRef.current?.select();
       } else if (e.key === 'F9') {
         e.preventDefault();
         setPaymentMethod((prev) => {
@@ -547,11 +641,25 @@ export default function PosPage() {
       } else if (e.key === 'F12' || (e.ctrlKey && e.key === 'Enter')) {
         e.preventDefault();
         void handleCompleteSale();
+      } else if (e.key === 'Escape') {
+        if (activeReceipt) setActiveReceipt(null);
+        else if (newCustOpen) setNewCustOpen(false);
+        else if (voidTarget) setVoidTarget(null);
+        else if (vaultOpen) setVaultOpen(false);
+      } else if (e.altKey && (e.key === 'd' || e.key === 'D')) {
+        e.preventDefault();
+        if (
+          cart.length > 0 &&
+          (typeof window === 'undefined' || window.confirm('Discard all items in current cart?'))
+        ) {
+          setCart([]);
+          setOverrideReason('');
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCompleteSale]);
+  }, [handleCompleteSale, activeReceipt, newCustOpen, voidTarget, vaultOpen, cart.length]);
 
   const handleBarcodeSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -624,11 +732,24 @@ export default function PosPage() {
         <div>
           <h1 className="font-heading text-2xl font-bold">Cashier POS Terminal</h1>
           <p className="text-xs text-[#94A3B8]">
-            Shortcuts: F2 Scan/Search · F9 Payment Mode · Ctrl+Enter Complete Sale
+            Shortcuts: F2 Search · F4 Customer · F8 Qty · F9 Payment · Ctrl+Enter/F12 Pay · Alt+D Discard
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void listLocalReceipts(activeStoreId ?? undefined)
+                .then((rows) => setLocalReceipts(rows))
+                .catch(() => setLocalReceipts([]));
+              setVaultOpen(true);
+            }}
+            className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-[#334155] bg-[#0E1223] px-3 py-2 text-xs font-semibold text-[#F8FAFC] hover:bg-[#1E293B]"
+          >
+            <Archive className="h-4 w-4" />
+            <span>Offline Receipts</span>
+          </button>
           <button
             type="button"
             disabled={!isOnline}
@@ -930,6 +1051,7 @@ export default function PosPage() {
                             <Minus className="h-4 w-4" />
                           </button>
                           <input
+                            ref={idx === cart.length - 1 ? lastQtyInputRef : undefined}
                             type="text"
                             inputMode="decimal"
                             aria-label={`Quantity for ${line.product.name}`}
@@ -962,9 +1084,22 @@ export default function PosPage() {
                           )}
                         </div>
 
-                        <span className="text-base font-bold text-[#F8FAFC] tabular-nums">
-                          {formatINR(lineTotal)}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {canDiscountOrOverride && (
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              aria-label={`Discount rupees for ${line.product.name}`}
+                              placeholder="Disc ₹"
+                              value={line.discountRupees}
+                              onChange={(e) => setCartLineDiscount(idx, e.target.value)}
+                              className="min-h-11 w-20 rounded-lg border border-[#334155] bg-[#0E1223] px-2 text-right text-xs text-amber-300 tabular-nums"
+                            />
+                          )}
+                          <span className="text-base font-bold text-[#F8FAFC] tabular-nums">
+                            {formatINR(lineTotal)}
+                          </span>
+                        </div>
                       </div>
                     </div>
                   );
@@ -997,19 +1132,32 @@ export default function PosPage() {
 
             {/* Customer Picker for Credit / Split */}
             <div className="space-y-2">
-              <label
-                htmlFor="pos-customer-select"
-                className="flex items-center gap-1.5 text-xs font-semibold text-[#94A3B8]"
-              >
-                <UserPlus className="h-3.5 w-3.5" />
-                <span>
-                  Customer{' '}
-                  {paymentMethod === 'CREDIT' || paymentMethod === 'SPLIT'
-                    ? '(Required for Credit)'
-                    : '(Optional)'}
-                </span>
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="pos-customer-select"
+                  className="flex items-center gap-1.5 text-xs font-semibold text-[#94A3B8]"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  <span>
+                    Customer (F4){' '}
+                    {paymentMethod === 'CREDIT' || paymentMethod === 'SPLIT'
+                      ? '(Required for Credit)'
+                      : '(Optional)'}
+                  </span>
+                </label>
+                {canCreateCustomer && isOnline && (
+                  <button
+                    type="button"
+                    onClick={() => setNewCustOpen(true)}
+                    className="inline-flex min-h-9 items-center gap-1 rounded-lg border border-[#334155] bg-[#1E293B] px-2.5 py-1 text-xs font-semibold text-[#F8FAFC] hover:bg-[#334155]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    New Customer
+                  </button>
+                )}
+              </div>
               <select
+                ref={customerSelectRef}
                 id="pos-customer-select"
                 value={customerId}
                 onChange={(e) => setCustomerId(e.target.value)}
@@ -1040,6 +1188,26 @@ export default function PosPage() {
                     onChange={(e) => setSplitPaidRupees(e.target.value)}
                     placeholder="e.g., 50.00"
                     className="mt-1 min-h-12 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC] tabular-nums focus:border-white focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {canDiscountOrOverride && (
+                <div>
+                  <label
+                    htmlFor="pos-override-reason"
+                    className="flex items-center gap-1.5 text-xs font-semibold text-amber-300"
+                  >
+                    <ShieldAlert className="h-3.5 w-3.5" />
+                    <span>Manager Override Reason (optional — allows expired/limit override)</span>
+                  </label>
+                  <input
+                    id="pos-override-reason"
+                    type="text"
+                    value={overrideReason}
+                    onChange={(e) => setOverrideReason(e.target.value)}
+                    placeholder="Leave blank for normal rules"
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-xs text-[#F8FAFC]"
                   />
                 </div>
               )}
@@ -1081,6 +1249,147 @@ export default function PosPage() {
       </div>
 
       <ReceiptModal receipt={activeReceipt} onClose={() => setActiveReceipt(null)} />
+
+      {newCustOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pos-new-cust-title"
+        >
+          <div className="w-full max-w-md rounded-xl border border-[#334155] bg-[#0E1223] p-5 text-[#F8FAFC]">
+            <div className="flex items-center justify-between border-b border-[#334155] pb-3">
+              <h2 id="pos-new-cust-title" className="font-heading text-base font-bold">
+                Quick Add Customer
+              </h2>
+              <button
+                type="button"
+                onClick={() => setNewCustOpen(false)}
+                aria-label="Close customer modal"
+                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={(e) => void handleInlineCreateCustomer(e)} className="mt-4 space-y-3">
+              <div>
+                <label htmlFor="pos-cust-name" className="block text-xs font-semibold text-[#94A3B8]">
+                  Customer Name
+                </label>
+                <input
+                  id="pos-cust-name"
+                  type="text"
+                  required
+                  value={newCustName}
+                  onChange={(e) => setNewCustName(e.target.value)}
+                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
+                />
+              </div>
+              <div>
+                <label htmlFor="pos-cust-phone" className="block text-xs font-semibold text-[#94A3B8]">
+                  Phone (optional)
+                </label>
+                <input
+                  id="pos-cust-phone"
+                  type="tel"
+                  value={newCustPhone}
+                  onChange={(e) => setNewCustPhone(e.target.value)}
+                  className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
+                />
+              </div>
+              {canDiscountOrOverride && (
+                <div>
+                  <label htmlFor="pos-cust-limit" className="block text-xs font-semibold text-[#94A3B8]">
+                    Credit Limit (₹)
+                  </label>
+                  <input
+                    id="pos-cust-limit"
+                    type="text"
+                    inputMode="decimal"
+                    value={newCustLimitRupees}
+                    onChange={(e) => setNewCustLimitRupees(e.target.value)}
+                    className="mt-1 min-h-11 w-full rounded-lg border border-[#334155] bg-[#020617] px-3 py-2 text-sm text-[#F8FAFC]"
+                  />
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setNewCustOpen(false)}
+                  className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-4 py-2 text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={creatingCust}
+                  className="min-h-11 rounded-lg bg-[#EF4444] px-4 py-2 text-xs font-bold text-black disabled:opacity-50"
+                >
+                  {creatingCust ? 'Adding…' : 'Create & Select'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {vaultOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pos-vault-title"
+        >
+          <div className="flex h-full w-full max-w-lg flex-col border-l border-[#334155] bg-[#020617] text-[#F8FAFC]">
+            <div className="flex items-center justify-between border-b border-[#334155] bg-[#0E1223] px-5 py-4">
+              <h2 id="pos-vault-title" className="font-heading text-lg font-bold">
+                Saved Offline Receipts ({localReceipts.length})
+              </h2>
+              <button
+                type="button"
+                onClick={() => setVaultOpen(false)}
+                aria-label="Close offline receipts"
+                className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[#334155] bg-[#1E293B]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+              {localReceipts.length === 0 ? (
+                <p className="py-10 text-center text-xs text-[#94A3B8]">
+                  No locally stored receipts yet.
+                </p>
+              ) : (
+                localReceipts.map((r) => (
+                  <div
+                    key={r.localRef}
+                    className="flex items-center justify-between gap-3 rounded-xl border border-[#334155] bg-[#0E1223] p-3.5 text-xs"
+                  >
+                    <div>
+                      <p className="font-mono font-bold text-[#F8FAFC]">
+                        {r.receiptNumber ?? r.commandId ?? r.localRef}
+                      </p>
+                      <p className="text-[#94A3B8]">
+                        {r.syncState} · {r.paymentMethod}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold tabular-nums">{formatINR(r.totalAmountMinor)}</span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveReceipt(r)}
+                        className="min-h-11 rounded-lg border border-[#334155] bg-[#1E293B] px-3 py-1.5 font-semibold"
+                      >
+                        Print
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {voidTarget && (
         <div

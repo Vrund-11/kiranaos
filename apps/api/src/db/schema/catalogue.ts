@@ -134,6 +134,8 @@ export const suppliers = pgTable(
     phone: varchar('phone', { length: 24 }),
     email: citext('email'),
     address: text('address'),
+    gstin: varchar('gstin', { length: 24 }),
+    notes: text('notes'),
     active: boolean('active').notNull().default(true),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

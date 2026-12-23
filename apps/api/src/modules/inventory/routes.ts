@@ -14,7 +14,22 @@ import {
   TRANSFER_STATUS_ENUM,
   UuidSchema,
 } from '@kiranaos/contracts';
-import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, or, sql } from 'drizzle-orm';
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  gte,
+  ilike,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  or,
+  sql,
+} from 'drizzle-orm';
 import { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { type Database } from '../../db/client.js';
@@ -67,6 +82,74 @@ export async function registerInventoryRoutes(
   const { authenticate, requireRole } = createAuthHelpers(db, env);
 
   // Static inventory endpoints MUST precede /inventory/:productId
+  app.get(
+    '/inventory/balances',
+    { preHandler: [authenticate, requireRole(ROLE_ENUM)] },
+    async (request, reply) => {
+      const orgId = request.auth!.orgId!;
+      const query = CursorPageQuerySchema.extend({
+        storeId: UuidSchema,
+        search: z.string().trim().optional(),
+        active: z.enum(['true', 'false', 'all']).default('true'),
+      }).parse(request.query);
+      await requireStoreAccess(db, request.auth!, query.storeId, ROLE_ENUM);
+
+      const conditions = [
+        eq(products.organisationId, orgId),
+        isNull(products.deletedAt),
+        eq(stockBalances.storeId, query.storeId),
+      ];
+      if (query.active !== 'all') {
+        conditions.push(eq(products.active, query.active === 'true'));
+      }
+      if (query.search) {
+        const pattern = `%${query.search}%`;
+        conditions.push(or(ilike(products.name, pattern), ilike(products.sku, pattern))!);
+      }
+      if (query.cursor) {
+        const cur = decodeCursor(query.cursor);
+        const curDate = new Date(cur.t);
+        conditions.push(
+          or(
+            lt(stockBalances.updatedAt, curDate),
+            and(eq(stockBalances.updatedAt, curDate), lt(stockBalances.id, cur.id)),
+          )!,
+        );
+      }
+
+      const rows = await db
+        .select({
+          id: stockBalances.id,
+          storeId: stockBalances.storeId,
+          productId: products.id,
+          productName: products.name,
+          sku: products.sku,
+          baseUnit: products.baseUnit,
+          reorderLevel: products.reorderLevel,
+          active: products.active,
+          quantityOnHand: stockBalances.quantityOnHand,
+          quantityReserved: stockBalances.quantityReserved,
+          version: stockBalances.version,
+          updatedAt: stockBalances.updatedAt,
+        })
+        .from(stockBalances)
+        .innerJoin(
+          products,
+          and(
+            eq(products.organisationId, stockBalances.organisationId),
+            eq(products.id, stockBalances.productId),
+          ),
+        )
+        .where(and(...conditions))
+        .orderBy(desc(stockBalances.updatedAt), desc(stockBalances.id))
+        .limit(query.limit + 1);
+
+      return reply.status(200).send(
+        buildCursorPage(rows, query.limit, (r) => ({ t: r.updatedAt, id: r.id })),
+      );
+    },
+  );
+
   app.get(
     '/inventory/low-stock',
     { preHandler: [authenticate, requireRole(ROLE_ENUM)] },
@@ -623,7 +706,7 @@ export async function registerInventoryRoutes(
 
       return reply.status(200).send({
         product,
-        balance: balance ?? null,
+        balance: balance ? { ...balance, baseUnit: product.baseUnit } : null,
         batches,
         recentLedger,
       });

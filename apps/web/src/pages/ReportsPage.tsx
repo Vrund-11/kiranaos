@@ -17,14 +17,28 @@ import {
 } from 'recharts';
 import { api, ApiClientError } from '../lib/api.js';
 import { useAuth } from '../lib/auth.js';
-import { formatINR } from '../lib/format.js';
+import { formatINR, formatQty } from '../lib/format.js';
 import { useSync } from '../lib/sync-engine.js';
-import type { MoverRowDto, SalesReportSummary, StoreComparisonRowDto } from '../lib/types.js';
+import type {
+  CreditAgingReportDto,
+  InventoryReportSummary,
+  MoverRowDto,
+  ReorderHintRowDto,
+  SalesReportSummary,
+  StoreComparisonRowDto,
+  SupplierReportRowDto,
+} from '../lib/types.js';
+
+type ReportTab = 'sales' | 'inventory' | 'suppliers' | 'credit' | 'reorder';
 
 export default function ReportsPage() {
   const { activeStoreId, hasRole } = useAuth();
   const { isOnline } = useSync();
   const canCompareStores = hasRole('OWNER', 'ACCOUNTANT');
+  const canAllStores = hasRole('OWNER', 'ACCOUNTANT');
+
+  const [tab, setTab] = useState<ReportTab>('sales');
+  const [allStoresScope, setAllStoresScope] = useState(false);
 
   const [fromDate, setFromDate] = useState(() => {
     const d = new Date();
@@ -37,6 +51,14 @@ export default function ReportsPage() {
   const [fastMovers, setFastMovers] = useState<MoverRowDto[]>([]);
   const [slowMovers, setSlowMovers] = useState<MoverRowDto[]>([]);
   const [storeComparison, setStoreComparison] = useState<StoreComparisonRowDto[]>([]);
+  const [inventoryReport, setInventoryReport] = useState<InventoryReportSummary | null>(null);
+  const [supplierReport, setSupplierReport] = useState<SupplierReportRowDto[]>([]);
+  const [creditAging, setCreditAging] = useState<CreditAgingReportDto | null>(null);
+  const [reorderHints, setReorderHints] = useState<{
+    formula: string;
+    data: ReorderHintRowDto[];
+  } | null>(null);
+
   const [loading, setLoading] = useState(true);
   const [banner, setBanner] = useState<{ tone: 'error' | 'success'; text: string } | null>(null);
   const [lastExportJob, setLastExportJob] = useState<{
@@ -46,6 +68,8 @@ export default function ReportsPage() {
     downloadUrl: string | null;
   } | null>(null);
 
+  const effectiveStoreId = allStoresScope && canAllStores ? undefined : (activeStoreId ?? undefined);
+
   const loadReports = useCallback(async () => {
     if (!isOnline) {
       setLoading(false);
@@ -54,25 +78,36 @@ export default function ReportsPage() {
     setLoading(true);
     setBanner(null);
     try {
-      const [salesRes, moversRes, compRes] = await Promise.all([
-        api.getSalesReport({
-          storeId: activeStoreId ?? undefined,
-          from: fromDate,
-          to: toDate,
-        }),
-        api.getMoversReport({
-          storeId: activeStoreId ?? undefined,
-          from: fromDate,
-          to: toDate,
-        }),
-        canCompareStores
-          ? api.getStoreComparisonReport().catch(() => ({ data: [] }))
-          : Promise.resolve({ data: [] }),
-      ]);
+      const [salesRes, moversRes, compRes, invRes, supRes, agingRes, reorderRes] =
+        await Promise.all([
+          api.getSalesReport({
+            storeId: effectiveStoreId,
+            from: fromDate,
+            to: toDate,
+          }),
+          api.getMoversReport({
+            storeId: effectiveStoreId,
+            from: fromDate,
+            to: toDate,
+          }),
+          canCompareStores
+            ? api.getStoreComparisonReport().catch(() => ({ data: [] }))
+            : Promise.resolve({ data: [] }),
+          api.getInventoryReport(effectiveStoreId).catch(() => null),
+          api.getSuppliersReport(effectiveStoreId).catch(() => ({ data: [] })),
+          api.getCreditAgingReport(effectiveStoreId).catch(() => null),
+          activeStoreId
+            ? api.getReorderHintsReport(activeStoreId).catch(() => null)
+            : Promise.resolve(null),
+        ]);
       setSalesReport(salesRes);
       setFastMovers(moversRes.fastMovers ?? []);
       setSlowMovers(moversRes.slowMovers ?? []);
       setStoreComparison(compRes.data ?? []);
+      setInventoryReport(invRes);
+      setSupplierReport(supRes.data ?? []);
+      setCreditAging(agingRes);
+      setReorderHints(reorderRes);
     } catch (err) {
       setBanner({
         tone: 'error',
@@ -81,18 +116,45 @@ export default function ReportsPage() {
     } finally {
       setLoading(false);
     }
-  }, [activeStoreId, fromDate, toDate, isOnline, canCompareStores]);
+  }, [effectiveStoreId, activeStoreId, fromDate, toDate, isOnline, canCompareStores]);
 
   useEffect(() => {
     void loadReports();
   }, [loadReports]);
+
+  // Auto-poll BullMQ CSV export job while QUEUED
+  useEffect(() => {
+    if (!lastExportJob || lastExportJob.status !== 'QUEUED' || !isOnline) return;
+    const timer = setInterval(() => {
+      void api
+        .getExportStatus(lastExportJob.jobId)
+        .then((res) => {
+          setLastExportJob((prev) =>
+            prev ? { ...prev, status: res.status, downloadUrl: res.downloadUrl } : null,
+          );
+          if (res.status === 'COMPLETED') {
+            setBanner({
+              tone: 'success',
+              text: `${lastExportJob.reportType} CSV export ready for download.`,
+            });
+          } else if (res.status === 'FAILED') {
+            setBanner({
+              tone: 'error',
+              text: `${lastExportJob.reportType} CSV export failed.`,
+            });
+          }
+        })
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [lastExportJob, isOnline]);
 
   const handleExport = async (reportType: 'SALES' | 'INVENTORY' | 'CREDIT_AGING' | 'LEDGER') => {
     setBanner(null);
     try {
       const res = await api.exportReportCsv({
         reportType,
-        storeId: activeStoreId ?? undefined,
+        storeId: effectiveStoreId,
         from: fromDate,
         to: toDate,
       });
@@ -104,7 +166,7 @@ export default function ReportsPage() {
       });
       setBanner({
         tone: 'success',
-        text: `CSV export (${reportType}) queued — Job ${res.jobId} (${res.status}).`,
+        text: `CSV export (${reportType}) queued — Job ${res.jobId} (${res.status}). Polling automatically…`,
       });
     } catch (err) {
       setBanner({
@@ -160,6 +222,19 @@ export default function ReportsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {canAllStores && (
+            <button
+              type="button"
+              onClick={() => setAllStoresScope((v) => !v)}
+              className={`min-h-11 rounded-lg px-3 py-2 text-xs font-semibold ${
+                allStoresScope
+                  ? 'bg-[#EF4444] text-black'
+                  : 'border border-[#334155] bg-[#0E1223] text-[#F8FAFC]'
+              }`}
+            >
+              {allStoresScope ? 'Scope: All Stores' : 'Scope: Active Store'}
+            </button>
+          )}
           <label htmlFor="rep-from" className="sr-only">From date</label>
           <input
             id="rep-from"
@@ -268,7 +343,33 @@ export default function ReportsPage() {
         </div>
       </div>
 
-      {/* Recharts Grid */}
+      {/* Report Section Tabs */}
+      <div className="flex flex-wrap gap-2 border-b border-[#334155] pb-3">
+        {[
+          { id: 'sales' as const, label: 'Sales & Movers' },
+          { id: 'inventory' as const, label: 'Inventory Valuation' },
+          { id: 'suppliers' as const, label: 'Supplier Spend' },
+          { id: 'credit' as const, label: 'Credit Aging' },
+          { id: 'reorder' as const, label: 'Reorder Hints' },
+        ].map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => setTab(item.id)}
+            className={`min-h-11 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
+              tab === item.id
+                ? 'bg-[#EF4444] text-black'
+                : 'border border-[#334155] bg-[#0E1223] text-[#94A3B8] hover:text-[#F8FAFC]'
+            }`}
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {tab === 'sales' && (
+        <>
+          {/* Recharts Grid */}
       <div className="grid gap-5 lg:grid-cols-2">
         <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4 space-y-3">
           <h2 className="font-heading text-base font-bold">Daily Revenue Trend (INR)</h2>
@@ -397,6 +498,182 @@ export default function ReportsPage() {
           </div>
         )}
       </div>
+        </>
+      )}
+
+      {tab === 'inventory' && (
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 tabular-nums">
+          <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4">
+            <p className="text-xs text-[#94A3B8]">Active Stocked SKUs</p>
+            <p className="mt-1 font-heading text-2xl font-bold">
+              {inventoryReport?.totalSkus ?? 0}
+            </p>
+            <p className="mt-1 text-xs text-[#94A3B8]">
+              Qty on hand: {inventoryReport?.totalQuantityOnHand ?? '0.0000'}
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4">
+            <p className="text-xs text-[#94A3B8]">Cost Valuation</p>
+            <p className="mt-1 font-heading text-2xl font-bold">
+              {formatINR(inventoryReport?.totalCostValueMinor ?? 0)}
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4">
+            <p className="text-xs text-[#94A3B8]">Retail Valuation</p>
+            <p className="mt-1 font-heading text-2xl font-bold text-emerald-300">
+              {formatINR(inventoryReport?.totalRetailValueMinor ?? 0)}
+            </p>
+          </div>
+          <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4">
+            <p className="text-xs text-[#94A3B8]">Low / Expiring / Expired</p>
+            <p className="mt-1 font-heading text-xl font-bold text-amber-300">
+              {inventoryReport?.lowStockCount ?? 0} / {inventoryReport?.expiringSoonCount ?? 0} /{' '}
+              <span className="text-red-300">{inventoryReport?.expiredCount ?? 0}</span>
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === 'suppliers' && (
+        <div className="overflow-x-auto rounded-xl border border-[#334155] bg-[#0E1223]">
+          <table className="w-full text-left text-xs tabular-nums">
+            <thead>
+              <tr className="border-b border-[#334155] bg-[#0F172A] text-[#94A3B8]">
+                <th scope="col" className="px-4 py-3 font-semibold">Supplier</th>
+                <th scope="col" className="px-4 py-3 text-right font-semibold">Receipts</th>
+                <th scope="col" className="px-4 py-3 text-right font-semibold">Total Spend</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#1E293B]">
+              {supplierReport.length === 0 ? (
+                <tr>
+                  <td colSpan={3} className="px-4 py-6 text-center text-[#94A3B8]">
+                    No supplier receipts recorded.
+                  </td>
+                </tr>
+              ) : (
+                supplierReport.map((r) => (
+                  <tr key={r.supplierId}>
+                    <td className="px-4 py-3 font-semibold text-[#F8FAFC]">{r.supplierName}</td>
+                    <td className="px-4 py-3 text-right">{r.receiptCount}</td>
+                    <td className="px-4 py-3 text-right font-bold">
+                      {formatINR(r.totalSpendMinor)}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {tab === 'credit' && (
+        <div className="space-y-4">
+          <div className="grid gap-3 sm:grid-cols-3 tabular-nums">
+            <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4">
+              <p className="text-xs text-[#94A3B8]">0–30 Days</p>
+              <p className="mt-1 font-heading text-xl font-bold">
+                {formatINR(creditAging?.buckets.d0_30Minor ?? 0)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4">
+              <p className="text-xs text-[#94A3B8]">31–60 Days</p>
+              <p className="mt-1 font-heading text-xl font-bold text-amber-300">
+                {formatINR(creditAging?.buckets.d31_60Minor ?? 0)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-[#334155] bg-[#0E1223] p-4">
+              <p className="text-xs text-[#94A3B8]">61+ Days Overdue</p>
+              <p className="mt-1 font-heading text-xl font-bold text-[#EF4444]">
+                {formatINR(creditAging?.buckets.d61PlusMinor ?? 0)}
+              </p>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-[#334155] bg-[#0E1223]">
+            <table className="w-full text-left text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-[#334155] bg-[#0F172A] text-[#94A3B8]">
+                  <th scope="col" className="px-4 py-3 font-semibold">Customer</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">Phone</th>
+                  <th scope="col" className="px-4 py-3 text-right font-semibold">Days</th>
+                  <th scope="col" className="px-4 py-3 text-right font-semibold">Limit</th>
+                  <th scope="col" className="px-4 py-3 text-right font-semibold">Balance</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1E293B]">
+                {(creditAging?.customers ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-6 text-center text-[#94A3B8]">
+                      No outstanding customer credit balances.
+                    </td>
+                  </tr>
+                ) : (
+                  (creditAging?.customers ?? []).map((c) => (
+                    <tr key={c.customerId}>
+                      <td className="px-4 py-3 font-semibold text-[#F8FAFC]">{c.name}</td>
+                      <td className="px-4 py-3 font-mono text-[#94A3B8]">{c.phone ?? '—'}</td>
+                      <td className="px-4 py-3 text-right">{c.daysOutstanding}d</td>
+                      <td className="px-4 py-3 text-right">{formatINR(c.creditLimitMinor)}</td>
+                      <td className="px-4 py-3 text-right font-bold text-amber-300">
+                        {formatINR(c.currentBalanceMinor)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'reorder' && (
+        <div className="space-y-3">
+          {reorderHints?.formula && (
+            <p className="text-xs text-[#94A3B8]">
+              Formula: <code>{reorderHints.formula}</code>
+            </p>
+          )}
+          <div className="overflow-x-auto rounded-xl border border-[#334155] bg-[#0E1223]">
+            <table className="w-full text-left text-xs tabular-nums">
+              <thead>
+                <tr className="border-b border-[#334155] bg-[#0F172A] text-[#94A3B8]">
+                  <th scope="col" className="px-4 py-3 font-semibold">SKU</th>
+                  <th scope="col" className="px-4 py-3 font-semibold">Product</th>
+                  <th scope="col" className="px-4 py-3 text-right font-semibold">On Hand</th>
+                  <th scope="col" className="px-4 py-3 text-right font-semibold">14d Sold</th>
+                  <th scope="col" className="px-4 py-3 text-right font-semibold">Daily Avg</th>
+                  <th scope="col" className="px-4 py-3 text-right font-semibold">Suggested Order</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#1E293B]">
+                {(reorderHints?.data ?? []).length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-emerald-300">
+                      All active SKUs are above reorder levels.
+                    </td>
+                  </tr>
+                ) : (
+                  (reorderHints?.data ?? []).map((h) => (
+                    <tr key={h.productId}>
+                      <td className="px-4 py-3 font-mono">{h.sku}</td>
+                      <td className="px-4 py-3 font-semibold text-[#F8FAFC]">{h.name}</td>
+                      <td className="px-4 py-3 text-right text-amber-300">
+                        {formatQty(h.onHand, h.baseUnit)}
+                      </td>
+                      <td className="px-4 py-3 text-right">{formatQty(h.sold14d, h.baseUnit)}</td>
+                      <td className="px-4 py-3 text-right">{h.dailyAvg}</td>
+                      <td className="px-4 py-3 text-right font-bold text-[#EF4444]">
+                        {formatQty(h.suggestedReorderQty, h.baseUnit)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

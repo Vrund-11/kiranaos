@@ -47,7 +47,9 @@ export const QUEUE_CONFIGS: Record<QueueName, QueueRuntimeConfig> = {
 const EVENT_QUEUE_MAP: Record<string, QueueName[]> = {
   [OUTBOX_EVENT_TYPES.SALE_COMPLETED]: ['inventory-alerts', 'reports'],
   [OUTBOX_EVENT_TYPES.SALE_VOIDED]: ['inventory-alerts', 'reports'],
+  [OUTBOX_EVENT_TYPES.SALE_RETURNED]: ['inventory-alerts', 'reports'],
   [OUTBOX_EVENT_TYPES.CREDIT_REPAYMENT_RECORDED]: ['reports'],
+  [OUTBOX_EVENT_TYPES.SUPPLIER_PAYMENT_RECORDED]: ['reports'],
   [OUTBOX_EVENT_TYPES.STOCK_ADJUSTED]: ['inventory-alerts'],
   [OUTBOX_EVENT_TYPES.RECONCILIATION_REPAIRED]: ['inventory-alerts'],
   [OUTBOX_EVENT_TYPES.TRANSFER_DISPATCHED]: ['inventory-alerts'],
@@ -56,6 +58,7 @@ const EVENT_QUEUE_MAP: Record<string, QueueName[]> = {
   [OUTBOX_EVENT_TYPES.INVOICE_OCR_REQUESTED]: ['invoice-processing'],
   [OUTBOX_EVENT_TYPES.REPORT_EXPORT_REQUESTED]: ['exports'],
   [OUTBOX_EVENT_TYPES.SYNC_CONFLICT_RESOLVED]: ['sync'],
+  [OUTBOX_EVENT_TYPES.STAFF_INVITED]: ['sync'],
   'sale.committed': ['inventory-alerts', 'reports'],
   'sale.voided': ['inventory-alerts', 'reports'],
   'stock.adjusted': ['inventory-alerts'],

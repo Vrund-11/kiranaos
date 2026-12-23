@@ -965,33 +965,42 @@ describe.skipIf(!dbAvailable)('KiranaOS Core API integration & concurrency suite
     expect(badMime.json().error.code).toBe(ERROR_CODES.UNSUPPORTED_MEDIA_TYPE);
   });
 
-  it('enforces org-wide RBAC vs store-scoped manager, blocks RECONCILIATION_REPAIR abuse, and hardens conflict resolve', async () => {
+  it('enforces updated RBAC for MANAGER/CASHIER, blocks RECONCILIATION_REPAIR abuse, and hardens conflict resolve', async () => {
     const ownerToken = await loginToken('owner@lakshmi.example');
     const managerToken = await loginToken('manager@lakshmi.example');
     const cashierToken = await loginToken('cashier@lakshmi.example');
 
-    // Store-scoped MANAGER cannot mutate org-wide categories, suppliers, products, or customer credit limits
+    // Store-scoped MANAGER can create categories, suppliers, products, and adjust customer credit limits,
+    // while still blocked from modifying org-wide product pricing/active status
     const mgrCat = await app.inject({
       method: 'POST',
       url: '/api/v1/categories',
       headers: { authorization: `Bearer ${managerToken}` },
-      payload: { name: 'Blocked Category' },
+      payload: { name: `Manager Cat ${crypto.randomBytes(2).toString('hex')}` },
     });
-    expect(mgrCat.statusCode).toBe(403);
+    expect(mgrCat.statusCode).toBe(201);
+
+    const mgrSup = await app.inject({
+      method: 'POST',
+      url: '/api/v1/suppliers',
+      headers: { authorization: `Bearer ${managerToken}` },
+      payload: { name: `Manager Sup ${crypto.randomBytes(2).toString('hex')}`, gstin: '29ABCDE1234F1Z5' },
+    });
+    expect(mgrSup.statusCode).toBe(201);
 
     const mgrProd = await app.inject({
       method: 'POST',
       url: '/api/v1/products',
       headers: { authorization: `Bearer ${managerToken}` },
       payload: {
-        name: 'Blocked Prod',
-        sku: `BLK-${crypto.randomBytes(3).toString('hex')}`,
+        name: 'Manager Prod',
+        sku: `MGR-${crypto.randomBytes(3).toString('hex')}`,
         baseUnit: 'pcs',
         costPriceMinor: 100,
         sellingPriceMinor: 200,
       },
     });
-    expect(mgrProd.statusCode).toBe(403);
+    expect(mgrProd.statusCode).toBe(201);
 
     const mgrPricePatch = await app.inject({
       method: 'PATCH',
@@ -1007,7 +1016,7 @@ describe.skipIf(!dbAvailable)('KiranaOS Core API integration & concurrency suite
       headers: { authorization: `Bearer ${managerToken}` },
       payload: { creditLimitMinor: 9_999_999 },
     });
-    expect(mgrCredit.statusCode).toBe(403);
+    expect(mgrCredit.statusCode).toBe(200);
 
     // Reject RECONCILIATION_REPAIR on /stock-adjustments and CREATE_STOCK_ADJUSTMENT sync
     const badAdj = await app.inject({
@@ -1025,7 +1034,8 @@ describe.skipIf(!dbAvailable)('KiranaOS Core API integration & concurrency suite
     });
     expect(badAdj.statusCode).toBe(403);
 
-    // Conflict resolution is OWNER/MANAGER only and validates adjustedItems
+    // Conflict resolution: Cashier can resolve own command with ADJUST_QTY/PARTIAL/VOID,
+    // while OVERRIDE remains OWNER/MANAGER only and adjustedItems cannot be inflated
     const prod = await createProduct(ownerToken, { sellingPriceMinor: 1000 });
     await receiveStock(ownerToken, SEED.stores.mainBazaar, prod.id, [
       { quantity: '2', batchNumber: `CONF-${crypto.randomBytes(2).toString('hex')}`, unitCostMinor: 500 },
@@ -1057,17 +1067,17 @@ describe.skipIf(!dbAvailable)('KiranaOS Core API integration & concurrency suite
     expect(conflictPush.statusCode).toBe(200);
     expect(conflictPush.json().results[0].status).toBe('CONFLICT');
 
-    // Cashier blocked from resolving conflict
-    const cashierResolve = await app.inject({
+    // Cashier blocked from OVERRIDE on conflict
+    const cashierOverride = await app.inject({
       method: 'POST',
       url: `/api/v1/sync/conflicts/${cmdId}/resolve`,
       headers: {
         authorization: `Bearer ${cashierToken}`,
         'idempotency-key': `res-cash-${crypto.randomUUID()}`,
       },
-      payload: { action: 'PARTIAL' },
+      payload: { action: 'OVERRIDE', reason: 'Cashier attempting override' },
     });
-    expect(cashierResolve.statusCode).toBe(403);
+    expect(cashierOverride.statusCode).toBe(403);
 
     // Manager cannot inflate adjustedItems beyond original quantity
     const inflateResolve = await app.inject({
@@ -1084,12 +1094,12 @@ describe.skipIf(!dbAvailable)('KiranaOS Core API integration & concurrency suite
     });
     expect(inflateResolve.statusCode).toBe(400);
 
-    // Manager PARTIAL resolves with remaining 2 pcs
+    // Cashier CAN resolve their own conflict with PARTIAL for remaining 2 pcs
     const partialResolve = await app.inject({
       method: 'POST',
       url: `/api/v1/sync/conflicts/${cmdId}/resolve`,
       headers: {
-        authorization: `Bearer ${managerToken}`,
+        authorization: `Bearer ${cashierToken}`,
         'idempotency-key': `res-ok-${crypto.randomUUID()}`,
       },
       payload: { action: 'PARTIAL' },
@@ -1097,5 +1107,261 @@ describe.skipIf(!dbAvailable)('KiranaOS Core API integration & concurrency suite
     expect(partialResolve.statusCode).toBe(200);
     expect(partialResolve.json().status).toBe('RESOLVED');
     expect(partialResolve.json().result.totalAmountMinor).toBe(2000);
+  });
+
+  it('covers gap remediation: PLATFORM_ADMIN orgs/DLQ, staff PATCH, PO edit/submit/direct-receive/payments, sales returns, and physical count adjustments', async () => {
+    const platformToken = await loginToken('platform@kiranaos.example');
+    const ownerToken = await loginToken('owner@lakshmi.example');
+    const managerToken = await loginToken('manager@lakshmi.example');
+    const cashierToken = await loginToken('cashier@lakshmi.example');
+
+    // 1. PLATFORM_ADMIN org list, create, suspend/activate, DLQ list
+    const orgsList = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/organisations',
+      headers: { authorization: `Bearer ${platformToken}` },
+    });
+    expect(orgsList.statusCode).toBe(200);
+    expect(orgsList.json().data.length).toBeGreaterThanOrEqual(2);
+
+    const newOrgSlug = `adm-org-${crypto.randomBytes(3).toString('hex')}`;
+    const newOrgRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/admin/organisations',
+      headers: { authorization: `Bearer ${platformToken}` },
+      payload: {
+        name: `Admin Org ${newOrgSlug}`,
+        slug: newOrgSlug,
+        ownerEmail: `adm-owner-${newOrgSlug}@example.com`,
+      },
+    });
+    expect(newOrgRes.statusCode).toBe(201);
+    expect(newOrgRes.json().owner.inviteToken).toBeTruthy();
+
+    const suspendOrg = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/admin/organisations/${newOrgRes.json().id}`,
+      headers: { authorization: `Bearer ${platformToken}` },
+      payload: { status: 'SUSPENDED' },
+    });
+    expect(suspendOrg.statusCode).toBe(200);
+    expect(suspendOrg.json().status).toBe('SUSPENDED');
+
+    const dlqRes = await app.inject({
+      method: 'GET',
+      url: '/api/v1/admin/dlq',
+      headers: { authorization: `Bearer ${platformToken}` },
+    });
+    expect(dlqRes.statusCode).toBe(200);
+
+    // 2. GET / PATCH /api/v1/organisation
+    const orgGet = await app.inject({
+      method: 'GET',
+      url: '/api/v1/organisation',
+      headers: { authorization: `Bearer ${ownerToken}` },
+    });
+    expect(orgGet.statusCode).toBe(200);
+    const orgPatch = await app.inject({
+      method: 'PATCH',
+      url: '/api/v1/organisation',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { timezone: 'Asia/Kolkata' },
+    });
+    expect(orgPatch.statusCode).toBe(200);
+
+    // 3. PATCH /api/v1/staff/:membershipId role update & revoke
+    const invEmail = `staff-patch-${crypto.randomBytes(3).toString('hex')}@example.com`;
+    const invRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/staff/invites',
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: {
+        email: invEmail,
+        fullName: 'Patch Target',
+        role: 'CASHIER',
+        storeId: SEED.stores.mainBazaar,
+      },
+    });
+    expect(invRes.statusCode).toBe(201);
+    const membershipId = invRes.json().id as string;
+
+    const patchRole = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/staff/${membershipId}`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { role: 'INVENTORY_CLERK', storeId: SEED.stores.mainBazaar },
+    });
+    expect(patchRole.statusCode).toBe(200);
+    expect(patchRole.json().role).toBe('INVENTORY_CLERK');
+
+    const revokeMem = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/staff/${membershipId}`,
+      headers: { authorization: `Bearer ${ownerToken}` },
+      payload: { status: 'REVOKED' },
+    });
+    expect(revokeMem.statusCode).toBe(200);
+    expect(revokeMem.json().status).toBe('REVOKED');
+
+    // 4. PO DRAFT edit -> submit, Direct Receive, and Supplier Payments
+    const prod = await createProduct(ownerToken, { sellingPriceMinor: 2000, costPriceMinor: 1000 });
+    const draftPo = await app.inject({
+      method: 'POST',
+      url: '/api/v1/purchases',
+      headers: { authorization: `Bearer ${managerToken}` },
+      payload: {
+        storeId: SEED.stores.mainBazaar,
+        supplierId: SEED.suppliers.gupta,
+        status: 'DRAFT',
+        items: [{ productId: prod.id, inputUnit: 'pcs', inputQuantity: '2', unitCostMinor: 1000, taxRateBps: 0 }],
+      },
+    });
+    expect(draftPo.statusCode).toBe(201);
+    const draftId = draftPo.json().id as string;
+
+    const patchPo = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/purchases/${draftId}`,
+      headers: { authorization: `Bearer ${managerToken}` },
+      payload: {
+        notes: 'Updated draft',
+        items: [{ productId: prod.id, inputUnit: 'pcs', inputQuantity: '5', unitCostMinor: 1000, taxRateBps: 0 }],
+      },
+    });
+    expect(patchPo.statusCode).toBe(200);
+    expect(patchPo.json().expectedTotalMinor).toBe(5000);
+
+    const submitPo = await app.inject({
+      method: 'POST',
+      url: `/api/v1/purchases/${draftId}/submit`,
+      headers: { authorization: `Bearer ${managerToken}` },
+    });
+    expect(submitPo.statusCode).toBe(200);
+    expect(submitPo.json().status).toBe('ORDERED');
+
+    const directRcv = await app.inject({
+      method: 'POST',
+      url: '/api/v1/purchases/direct-receive',
+      headers: {
+        authorization: `Bearer ${managerToken}`,
+        'idempotency-key': `dir-${crypto.randomUUID()}`,
+      },
+      payload: {
+        storeId: SEED.stores.mainBazaar,
+        supplierId: SEED.suppliers.gupta,
+        invoiceNumber: `DIR-${crypto.randomBytes(2).toString('hex')}`,
+        items: [
+          {
+            productId: prod.id,
+            inputUnit: 'pcs',
+            inputQuantity: '4',
+            unitCostMinor: 1000,
+            batchNumber: `DIR-B-${crypto.randomBytes(2).toString('hex')}`,
+          },
+        ],
+      },
+    });
+    expect(directRcv.statusCode).toBe(201);
+    expect(directRcv.json().purchaseOrderId).toBeNull();
+
+    const supPay = await app.inject({
+      method: 'POST',
+      url: `/api/v1/suppliers/${SEED.suppliers.gupta}/payments`,
+      headers: {
+        authorization: `Bearer ${managerToken}`,
+        'idempotency-key': `spay-${crypto.randomUUID()}`,
+      },
+      payload: {
+        storeId: SEED.stores.mainBazaar,
+        amountMinor: 1500,
+        method: 'CASH',
+        referenceNote: 'Cash advance',
+      },
+    });
+    expect(supPay.statusCode).toBe(201);
+
+    // 5. Physical Count stock adjustment & /inventory/balances baseUnit check
+    const countAdj = await app.inject({
+      method: 'POST',
+      url: '/api/v1/stock-adjustments',
+      headers: {
+        authorization: `Bearer ${managerToken}`,
+        'idempotency-key': `cnt-${crypto.randomUUID()}`,
+      },
+      payload: {
+        storeId: SEED.stores.mainBazaar,
+        reasonCode: 'CYCLE_COUNT',
+        items: [{ productId: prod.id, countedQuantity: '6' }],
+      },
+    });
+    expect(countAdj.statusCode).toBe(201);
+
+    const balRes = await app.inject({
+      method: 'GET',
+      url: `/api/v1/inventory/balances?storeId=${SEED.stores.mainBazaar}`,
+      headers: { authorization: `Bearer ${managerToken}` },
+    });
+    expect(balRes.statusCode).toBe(200);
+    const balRow = balRes.json().data.find((r: { productId: string }) => r.productId === prod.id);
+    expect(balRow).toBeTruthy();
+    expect(balRow.baseUnit).toBe('pcs');
+    expect(balRow.quantityOnHand).toBe('6.0000');
+
+    // 6. Sale + Partial Customer Return
+    const saleRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/sales',
+      headers: {
+        authorization: `Bearer ${cashierToken}`,
+        'idempotency-key': `ret-sale-${crypto.randomUUID()}`,
+      },
+      payload: {
+        storeId: SEED.stores.mainBazaar,
+        paymentMethod: 'CASH',
+        items: [{ productId: prod.id, inputUnit: 'pcs', inputQuantity: '3' }],
+      },
+    });
+    expect(saleRes.statusCode).toBe(201);
+    const saleId = saleRes.json().saleId as string;
+
+    const saleGet = await app.inject({
+      method: 'GET',
+      url: `/api/v1/sales/${saleId}`,
+      headers: { authorization: `Bearer ${cashierToken}` },
+    });
+    const saleItemId = saleGet.json().items[0].id as string;
+
+    const retRes = await app.inject({
+      method: 'POST',
+      url: `/api/v1/sales/${saleId}/returns`,
+      headers: {
+        authorization: `Bearer ${cashierToken}`,
+        'idempotency-key': `ret-${crypto.randomUUID()}`,
+      },
+      payload: {
+        reason: 'Customer returned 1 pc',
+        refundMethod: 'CASH',
+        items: [{ saleItemId, quantity: '1' }],
+      },
+    });
+    expect(retRes.statusCode).toBe(201);
+    expect(retRes.json().refundAmountMinor).toBe(2000);
+
+    // 7. Cashier conflict scoping + CASHIER creating customer with 0 limit vs >0 blocked
+    const cashCustOk = await app.inject({
+      method: 'POST',
+      url: '/api/v1/customers',
+      headers: { authorization: `Bearer ${cashierToken}` },
+      payload: { name: 'Walkin Walk', creditLimitMinor: 0 },
+    });
+    expect(cashCustOk.statusCode).toBe(201);
+
+    const cashCustForbidden = await app.inject({
+      method: 'POST',
+      url: '/api/v1/customers',
+      headers: { authorization: `Bearer ${cashierToken}` },
+      payload: { name: 'Blocked Limit', creditLimitMinor: 50000 },
+    });
+    expect(cashCustForbidden.statusCode).toBe(403);
   });
 });

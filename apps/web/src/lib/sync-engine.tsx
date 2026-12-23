@@ -1,4 +1,4 @@
-import type { SyncResolutionAction } from '@kiranaos/contracts';
+import type { StockAdjustmentReason, SyncResolutionAction } from '@kiranaos/contracts';
 import {
   createContext,
   useCallback,
@@ -46,6 +46,20 @@ interface SyncContextValue {
   closeDrawer: () => void;
   refreshCommands: () => Promise<void>;
   enqueueSaleCommand: (payload: Record<string, unknown>) => Promise<OfflineCommandRecord>;
+  enqueueCreditPayment: (
+    customerId: string,
+    payload: { amountMinor: number; method: 'CASH' | 'DIGITAL_MOCK'; referenceNote?: string },
+  ) => Promise<OfflineCommandRecord>;
+  enqueueStockAdjustment: (payload: {
+    reasonCode: StockAdjustmentReason;
+    notes?: string;
+    items: Array<{
+      productId: string;
+      batchId?: string | null;
+      quantityDelta?: string;
+      countedQuantity?: string;
+    }>;
+  }) => Promise<OfflineCommandRecord>;
   syncNow: () => Promise<void>;
   pullChanges: () => Promise<void>;
   resolveConflict: (
@@ -82,6 +96,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('conflicts');
 
   const syncLockRef = useRef(false);
+  const autoAttemptsRef = useRef(0);
+  const nextRetryAtRef = useRef(0);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refreshCommands = useCallback(async () => {
     try {
@@ -218,9 +235,14 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     };
   }, [isAuthenticated, activeStoreId, activeRole, isOnline, pullChanges]);
 
-  const syncNow = useCallback(async () => {
+  const syncNow = useCallback(async (isAutoTrigger = false) => {
     if (!isAuthenticated || !activeStoreId || !isOnline || syncLockRef.current) {
       return;
+    }
+
+    if (!isAutoTrigger) {
+      autoAttemptsRef.current = 0;
+      nextRetryAtRef.current = 0;
     }
 
     syncLockRef.current = true;
@@ -233,6 +255,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
 
       if (pending.length === 0) {
         await pullChanges();
+        autoAttemptsRef.current = 0;
+        nextRetryAtRef.current = 0;
         setLastSyncMessage('All commands synced.');
         return;
       }
@@ -305,6 +329,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       setLastSyncedAt(nowIso);
       await pullChanges();
       await refreshServerConflicts();
+      autoAttemptsRef.current = 0;
+      nextRetryAtRef.current = 0;
 
       if (conflictCount > 0) {
         setLastSyncMessage(`${conflictCount} sync conflict(s) require manual review.`);
@@ -316,7 +342,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
         setLastSyncMessage(`${appliedCount} queued command(s) synced.`);
       }
     } catch (err) {
-      // Revert IN_FLIGHT back to LOCAL_QUEUED on transient/network error
+      // Revert IN_FLIGHT back to LOCAL_QUEUED on transient/network error with exponential backoff
       const all = await listOfflineCommands();
       for (const cmd of all) {
         if (cmd.status === 'IN_FLIGHT') {
@@ -326,6 +352,10 @@ export function SyncProvider({ children }: { children: ReactNode }) {
           });
         }
       }
+      autoAttemptsRef.current += 1;
+      const backoffMs = Math.min(30_000, 2000 * 2 ** Math.min(autoAttemptsRef.current - 1, 4));
+      nextRetryAtRef.current = Date.now() + backoffMs;
+
       if (!isNetworkError(err) && err instanceof ApiClientError) {
         setLastSyncMessage(err.message);
       } else {
@@ -336,11 +366,13 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       syncLockRef.current = false;
       setIsSyncing(false);
     }
-  }, [isAuthenticated, activeStoreId, isOnline, pullChanges, refreshCommands]);
+  }, [isAuthenticated, activeStoreId, isOnline, pullChanges, refreshCommands, refreshServerConflicts]);
 
   // Listen to browser online/offline events and auto-flush on reconnect
   useEffect(() => {
     const handleOnline = () => {
+      autoAttemptsRef.current = 0;
+      nextRetryAtRef.current = 0;
       setIsOnline(true);
     };
     const handleOffline = () => {
@@ -355,23 +387,92 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const pendingQueuedCount = useMemo(
+    () => commands.filter((c) => c.status === 'LOCAL_QUEUED').length,
+    [commands],
+  );
+
   useEffect(() => {
-    if (isOnline && isAuthenticated && activeStoreId) {
-      const hasPending = commands.some((c) => c.status === 'LOCAL_QUEUED');
-      if (hasPending) {
-        void syncNow();
-      }
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
     }
-  }, [isOnline, isAuthenticated, activeStoreId, commands, syncNow]);
+    if (!isOnline || !isAuthenticated || !activeStoreId || pendingQueuedCount === 0) {
+      return;
+    }
+    if (autoAttemptsRef.current >= 5) {
+      return;
+    }
+    const delayMs = Math.max(0, nextRetryAtRef.current - Date.now());
+    retryTimerRef.current = setTimeout(() => {
+      void syncNow(true);
+    }, delayMs);
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [isOnline, isAuthenticated, activeStoreId, pendingQueuedCount, syncNow]);
 
   const enqueueSaleCommand = useCallback(
     async (payload: Record<string, unknown>) => {
       if (!activeStoreId) {
         throw new Error('Select a store before queuing offline sale.');
       }
+      autoAttemptsRef.current = 0;
+      nextRetryAtRef.current = 0;
       const record = await enqueueOfflineCommand({
         storeId: activeStoreId,
         type: 'CREATE_SALE',
+        payload,
+      });
+      await refreshCommands();
+      return record;
+    },
+    [activeStoreId, refreshCommands],
+  );
+
+  const enqueueCreditPayment = useCallback(
+    async (
+      customerId: string,
+      payload: { amountMinor: number; method: 'CASH' | 'DIGITAL_MOCK'; referenceNote?: string },
+    ) => {
+      if (!activeStoreId) {
+        throw new Error('Select a store before queuing offline credit repayment.');
+      }
+      autoAttemptsRef.current = 0;
+      nextRetryAtRef.current = 0;
+      const record = await enqueueOfflineCommand({
+        storeId: activeStoreId,
+        type: 'CREATE_CREDIT_PAYMENT',
+        payload: { customerId, ...payload },
+      });
+      await refreshCommands();
+      return record;
+    },
+    [activeStoreId, refreshCommands],
+  );
+
+  const enqueueStockAdjustment = useCallback(
+    async (payload: {
+      reasonCode: StockAdjustmentReason;
+      notes?: string;
+      items: Array<{
+        productId: string;
+        batchId?: string | null;
+        quantityDelta?: string;
+        countedQuantity?: string;
+      }>;
+    }) => {
+      if (!activeStoreId) {
+        throw new Error('Select a store before queuing offline stock adjustment.');
+      }
+      autoAttemptsRef.current = 0;
+      nextRetryAtRef.current = 0;
+      const record = await enqueueOfflineCommand({
+        storeId: activeStoreId,
+        type: 'CREATE_STOCK_ADJUSTMENT',
         payload,
       });
       await refreshCommands();
@@ -494,6 +595,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       closeDrawer,
       refreshCommands,
       enqueueSaleCommand,
+      enqueueCreditPayment,
+      enqueueStockAdjustment,
       syncNow,
       pullChanges,
       resolveConflict,
@@ -516,6 +619,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       closeDrawer,
       refreshCommands,
       enqueueSaleCommand,
+      enqueueCreditPayment,
+      enqueueStockAdjustment,
       syncNow,
       pullChanges,
       resolveConflict,

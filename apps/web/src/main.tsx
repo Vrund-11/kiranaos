@@ -9,7 +9,11 @@ import './index.css';
 
 const LandingPage = lazy(() => import('./pages/LandingPage.js'));
 const LoginPage = lazy(() => import('./pages/LoginPage.js'));
+const RegisterPage = lazy(() => import('./pages/RegisterPage.js'));
+const AcceptInvitePage = lazy(() => import('./pages/AcceptInvitePage.js'));
+const DashboardPage = lazy(() => import('./pages/DashboardPage.js'));
 const PosPage = lazy(() => import('./pages/PosPage.js'));
+const SalesPage = lazy(() => import('./pages/SalesPage.js'));
 const ProductsPage = lazy(() => import('./pages/ProductsPage.js'));
 const PurchasesPage = lazy(() => import('./pages/PurchasesPage.js'));
 const InventoryPage = lazy(() => import('./pages/InventoryPage.js'));
@@ -17,6 +21,7 @@ const CreditPage = lazy(() => import('./pages/CreditPage.js'));
 const ReportsPage = lazy(() => import('./pages/ReportsPage.js'));
 const StoresPage = lazy(() => import('./pages/StoresPage.js'));
 const NotificationsPage = lazy(() => import('./pages/NotificationsPage.js'));
+const AdminOrganisationsPage = lazy(() => import('./pages/AdminOrganisationsPage.js'));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -67,11 +72,29 @@ export function AppRoutes() {
       <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/login" element={<LoginGate />} />
+        <Route path="/register" element={<RegisterPage />} />
+        <Route path="/accept-invite" element={<AcceptInvitePage />} />
+        <Route
+          path="/dashboard"
+          element={
+            <RequireAuth>
+              <DashboardPage />
+            </RequireAuth>
+          }
+        />
         <Route
           path="/pos"
           element={
             <RequireAuth>
               <PosPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/sales"
+          element={
+            <RequireAuth>
+              <SalesPage />
             </RequireAuth>
           }
         />
@@ -128,6 +151,14 @@ export function AppRoutes() {
           element={
             <RequireAuth>
               <NotificationsPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/admin/organisations"
+          element={
+            <RequireAuth>
+              <AdminOrganisationsPage />
             </RequireAuth>
           }
         />
