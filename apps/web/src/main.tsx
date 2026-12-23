@@ -1,27 +1,139 @@
-import { ROLE_ENUM } from '@kiranaos/contracts';
-import { cn } from '@kiranaos/ui';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Store } from 'lucide-react';
-import { StrictMode } from 'react';
+import { lazy, StrictMode, Suspense, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { AppShell } from './components/AppShell.js';
+import { AuthProvider, getDefaultRouteForRole, useAuth } from './lib/auth.js';
+import { SyncProvider } from './lib/sync-engine.js';
 import './index.css';
 
-const queryClient = new QueryClient();
+const LandingPage = lazy(() => import('./pages/LandingPage.js'));
+const LoginPage = lazy(() => import('./pages/LoginPage.js'));
+const PosPage = lazy(() => import('./pages/PosPage.js'));
+const ProductsPage = lazy(() => import('./pages/ProductsPage.js'));
+const PurchasesPage = lazy(() => import('./pages/PurchasesPage.js'));
+const InventoryPage = lazy(() => import('./pages/InventoryPage.js'));
+const CreditPage = lazy(() => import('./pages/CreditPage.js'));
+const ReportsPage = lazy(() => import('./pages/ReportsPage.js'));
+const StoresPage = lazy(() => import('./pages/StoresPage.js'));
+const NotificationsPage = lazy(() => import('./pages/NotificationsPage.js'));
 
-export function AppShell() {
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: 1,
+      refetchOnWindowFocus: false,
+    },
+  },
+});
+
+function RouteLoader() {
   return (
-    <main className={cn('min-h-screen bg-[var(--color-background)] text-[var(--color-foreground)] p-6')}>
-      <div className="mx-auto max-w-3xl rounded-xl border border-[var(--color-border)] bg-[var(--color-card)] p-6">
-        <div className="flex items-center gap-3">
-          <Store className="h-6 w-6 text-[var(--color-accent)]" />
-          <h1 className="text-xl font-semibold">KiranaOS</h1>
-        </div>
-        <p className="mt-2 text-sm text-[var(--color-muted-foreground)]">
-          Foundation shell ready. Supported roles: {ROLE_ENUM.join(', ')}.
-        </p>
+    <div className="flex min-h-[60vh] items-center justify-center bg-[#020617] text-sm font-semibold text-[#94A3B8]">
+      Loading workspace…
+    </div>
+  );
+}
+
+function RequireAuth({ children }: { children: ReactNode }) {
+  const { isAuthenticated, isLoading } = useAuth();
+  if (isLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#020617] text-sm font-semibold text-[#94A3B8]">
+        Restoring counter session…
       </div>
-    </main>
+    );
+  }
+  if (!isAuthenticated) {
+    return <Navigate to="/login" replace />;
+  }
+  return <AppShell>{children}</AppShell>;
+}
+
+function LoginGate() {
+  const { isAuthenticated, isLoading, user, memberships } = useAuth();
+  if (isLoading) {
+    return <RouteLoader />;
+  }
+  if (isAuthenticated) {
+    return <Navigate to={getDefaultRouteForRole(user, memberships)} replace />;
+  }
+  return <LoginPage />;
+}
+
+export function AppRoutes() {
+  return (
+    <Suspense fallback={<RouteLoader />}>
+      <Routes>
+        <Route path="/" element={<LandingPage />} />
+        <Route path="/login" element={<LoginGate />} />
+        <Route
+          path="/pos"
+          element={
+            <RequireAuth>
+              <PosPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/products"
+          element={
+            <RequireAuth>
+              <ProductsPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/purchases"
+          element={
+            <RequireAuth>
+              <PurchasesPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/inventory"
+          element={
+            <RequireAuth>
+              <InventoryPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/credit"
+          element={
+            <RequireAuth>
+              <CreditPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/reports"
+          element={
+            <RequireAuth>
+              <ReportsPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/stores"
+          element={
+            <RequireAuth>
+              <StoresPage />
+            </RequireAuth>
+          }
+        />
+        <Route
+          path="/notifications"
+          element={
+            <RequireAuth>
+              <NotificationsPage />
+            </RequireAuth>
+          }
+        />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </Suspense>
   );
 }
 
@@ -31,9 +143,11 @@ if (rootEl) {
     <StrictMode>
       <QueryClientProvider client={queryClient}>
         <BrowserRouter>
-          <Routes>
-            <Route path="*" element={<AppShell />} />
-          </Routes>
+          <AuthProvider>
+            <SyncProvider>
+              <AppRoutes />
+            </SyncProvider>
+          </AuthProvider>
         </BrowserRouter>
       </QueryClientProvider>
     </StrictMode>,
