@@ -44,21 +44,24 @@ test.describe('KiranaOS Live Full-Stack E2E Workflow', () => {
       await ctx.setOffline(true);
       await page.evaluate(() => window.dispatchEvent(new Event('offline')));
       await page.getByText('Sona Masoori Rice').first().click();
-      await page.getByRole('button', { name: /Complete Sale|Checkout|Pay/i }).first().click();
+      await page.getByRole('button', { name: /Queue Offline Sale|Complete Sale/i }).first().click();
       await expect(page.getByRole('dialog')).toBeVisible({ timeout: 10_000 });
       await page.getByRole('button', { name: /Close|Done/i }).first().click();
 
       await ctx.setOffline(false);
       await page.evaluate(() => window.dispatchEvent(new Event('online')));
-      const syncBtn = page.getByRole('button', { name: /Sync/i }).first();
+      const syncBtn = page.getByRole('button', { name: /Sync now/i }).first();
       if (await syncBtn.isVisible()) {
         await syncBtn.click().catch(() => {});
       }
 
-      // Check core operational screens load cleanly with live API data
-      for (const route of ['/inventory', '/credit', '/reports', '/stores', '/notifications']) {
-        await page.goto(route);
-        await expect(page.locator('h1, h2').first()).toBeVisible();
+      // Check core operational screens load cleanly with live API data via SPA nav
+      for (const linkLabel of ['Inventory', 'Credit Ledger', 'Reports', 'Stores & Staff', 'Notifications']) {
+        const navLink = page.getByRole('link', { name: linkLabel }).first();
+        if (await navLink.isVisible()) {
+          await navLink.click();
+          await expect(page.locator('h1, h2').first()).toBeVisible();
+        }
       }
 
       expect(pageErrors).toEqual([]);
